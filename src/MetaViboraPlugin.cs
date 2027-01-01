@@ -9,7 +9,7 @@ public sealed class MetaViboraPlugin : BasePlugin
 {
     public const string PluginGuid = "com.eouser.metavibora";
     public const string PluginName = "MetaVibora";
-    public const string PluginVersion = "0.2.0";
+    public const string PluginVersion = "0.3.0";
 
     private Harmony _harmony;
 
@@ -21,9 +21,10 @@ public sealed class MetaViboraPlugin : BasePlugin
             MetaViboraPatches.Install(_harmony, Log);
 
             Log.LogInfo($"{PluginName} {PluginVersion} loaded.");
-            Log.LogInfo("Mode: FreePlay only. Local Viper remains Viper and keeps its native dissolve-on-kill behavior.");
-            Log.LogInfo("A separate native ShapeshifterRole helper is initialized for the local Viper to provide the additional Metamorfar button.");
-            Log.LogInfo("This build is experimental; the helper button and transformation still require an in-game test.");
+            Log.LogInfo("Mode: FreePlay only; the assigned role is never replaced.");
+            Log.LogInfo("Viper gets the original Shapeshifter ability as a native secondary button.");
+            Log.LogInfo("Shapeshifter gets the copied Viper kill/dissolve ability as a native secondary button.");
+            Log.LogInfo("No duplicate RoleBehaviour component is created. Runtime behavior still requires an in-game test.")
         }
         catch (Exception ex)
         {
