@@ -4,11 +4,21 @@ Android IL2CPP mod for Among Us. The build targets the **BepInEx Fusion / .NET 1
 
 ## Intended hybrid behavior
 
-- In **FreePlay only**, the local player keeps the original **ViperRole**. The mod no longer redirects Viper assignments to Shapeshifter.
-- Viper's original kill behavior remains active, including its native dissolve effect.
-- When the local Viper role initializes, the mod attempts to clone and initialize the game's native **ShapeshifterRole** for the same player. This helper is intended to provide a separate native **Metamorfar** ability button and reuse the game's original transformation flow.
-- The extra helper is not meant to replace the player's Viper role or alter other players' role assignments.
-- The local role display is changed to **MetaVíbora** when the game exposes a compatible `NiceName` getter.
+In **FreePlay only**, the mod keeps whichever original role the local player receives and adds the other role's ability through the game's native secondary ability slot:
+
+- **Viper:** keeps the original Viper kill button and dissolve behavior, and receives the original Shapeshifter transformation menu on the secondary button.
+- **Shapeshifter:** keeps the original transformation and receives a secondary button that uses the Viper kill effect.
+- The normal role assignment is not changed.
+- No second `RoleBehaviour` or cloned role component is initialized. Only the button settings are copied.
+- The local Viper role display is changed to **MetaVíbora** when the compatible `NiceName` getter is available.
+
+## Implementation notes
+
+- The game button is configured through `RoleBehaviour.SecondaryAbility` and `InitializeSecondaryAbilityButton()`.
+- The native `SecondaryAbilityButton` dispatches to `RoleBehaviour.UseSecondaryAbility()`; the plugin routes that call to the copied ability for the active local role.
+- For the Viper-to-Shapeshifter direction, the game’s original Shapeshifter selection menu and `CmdCheckShapeshift` flow are reused. In FreePlay, the role check is temporarily adapted only while the native shapeshift request is validated.
+- For the Shapeshifter-to-Viper direction, the copied button uses the existing kill target and native murder validation. The mod requests the Viper body prefab and applies `ViperDeadBody.SetupViperInfo` when the kill animation runs.
+- The implementation is reflection-based so it does not require generated Among Us interop assemblies at compile time.
 
 ## Build
 
@@ -25,11 +35,15 @@ Install the managed DLL in the loader's `BepInEx/plugins` directory (or import i
 
 Target loaders: **EriMods Celular** and **UserMods** when they run the compatible BepInEx Fusion / .NET 10 IL2CPP runtime.
 
-**Version 0.2.0 is experimental.** A successful build only confirms that the managed plugin compiles; it does not prove that the cloned Shapeshifter helper can create a visible second button or that Among Us accepts the transformation request while the player is still a Viper. This specific behavior must be tested in Among Us FreePlay.
+**Version 0.3.0 is an implementation build, not yet verified in-game.** A successful build confirms compilation only. Test both role directions in Among Us FreePlay:
 
-The implementation uses reflection to find the game's runtime types and Unity's native object-instantiation API. If the Shapeshifter template, its `Initialize(PlayerControl)` method, or the helper's button setup is unavailable in the installed game build, the plugin logs a warning and leaves the original Viper role untouched.
+1. Receive Viper and verify the original Viper kill plus the extra Shapeshifter secondary button.
+2. Receive Shapeshifter and verify the original transformation plus the extra Viper secondary button.
+3. Confirm that changing roles repeatedly does not cause the earlier freeze or heavy lag.
 
-The hybrid is restricted to the local player in FreePlay. It is not advertised as online-compatible.
+The Viper copied-kill dissolve depends on the installed game build exposing a Viper-specific body prefab through `GameManager.GetDeadBody(ViperRole)`. The plugin logs a warning if it cannot resolve this prefab or the native secondary-button setup.
+
+This hybrid is restricted to the local player in FreePlay. It is not advertised as online-compatible.
 
 ## License
 
@@ -39,5 +53,5 @@ This project is proprietary and protected by copyright. All rights reserved. Cop
 
 - Game version used for the initial investigation: Among Us 2026.12.1.
 - `RoleTypes.Shapeshifter` = 5; `RoleTypes.Viper` = 18.
-- `RoleBehaviour` has separate native `Ability` and `SecondaryAbility` slots; this build uses a cloned native Shapeshifter role helper rather than redirecting the Viper role assignment.
-- The source intentionally avoids hard references to generated game interop assemblies and resolves game types at runtime.
+- `RoleBehaviour` has separate `Ability` and `SecondaryAbility` slots.
+- The native secondary button calls `UseSecondaryAbility()`; Viper and Shapeshifter use the base implementation in the inspected game build.
