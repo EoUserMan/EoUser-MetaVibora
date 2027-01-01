@@ -389,7 +389,7 @@ internal static class MetaViboraRuntime
 
         object canInteract = InvokeBest(killButton, "CanInteract");
         if (target == null || ReadBool(killButton, "IsOnCooldown") ||
-            canInteract == InvokeFailure.Value || !Convert.ToBoolean(canInteract))
+            Equals(canInteract, InvokeFailure.Value) || !Convert.ToBoolean(canInteract))
             return;
 
         EnsureViperDeadBodyPrefab();
@@ -400,7 +400,7 @@ internal static class MetaViboraRuntime
         _pendingViperKillExpiresAt = RealtimeSeconds() + 5f;
 
         object result = InvokeBest(player, "CmdCheckMurder", target);
-        if (result == InvokeFailure.Value)
+        if (Equals(result, InvokeFailure.Value))
         {
             _pendingViperKillTargetId = null;
             return;
@@ -693,7 +693,7 @@ internal static class MetaViboraRuntime
 
             string methodName = roleOption ? "GetRoleFloat" : "GetFloat";
             object value = InvokeBest(source, methodName, option);
-            return value == null || value == InvokeFailure.Value ? fallback : Convert.ToSingle(value);
+            return value == null || Equals(value, InvokeFailure.Value) ? fallback : Convert.ToSingle(value);
         }
         catch
         {
