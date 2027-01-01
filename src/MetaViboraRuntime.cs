@@ -130,7 +130,8 @@ internal static class MetaViboraRuntime
         object player = __args?.FirstOrDefault(RuntimeAccess.IsLocalPlayer)
             ?? RuntimeAccess.ReadMember(__instance, "Player");
 
-        if (!RuntimeAccess.IsFreePlay() || !RuntimeAccess.IsLocalPlayer(player))
+        if (!RuntimeAccess.IsFreePlay() || !RuntimeAccess.IsLocalPlayer(player) ||
+            !IsRole(__instance, "Shapeshifter"))
             return;
 
         ConfigureSecondary(__instance, player, SecondaryMode.ShapeshifterGetsViper);
@@ -656,6 +657,10 @@ internal static class MetaViboraRuntime
     private static bool IsShapeshifted(object player)
         => string.Equals(RuntimeAccess.ReadMember(player, "CurrentOutfitType")?.ToString(),
             "Shapeshifted", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsRole(object role, string roleName)
+        => string.Equals(RuntimeAccess.ReadMember(role, "Role")?.ToString(),
+            roleName, StringComparison.OrdinalIgnoreCase);
 
     private static float GetRoleFloat(string optionName, float fallback)
         => GetFloatOption(optionName, true, fallback);
