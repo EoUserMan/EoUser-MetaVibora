@@ -18,6 +18,7 @@
     <Reference Include="BepInEx.Unity.IL2CPP" HintPath="$(BepInExUnityIL2CPP)" Private="false" />
     <Reference Include="BepInEx.Core" HintPath="$(BepInExCore)" Private="false" />
     <PackageReference Include="HarmonyX" Version="2.16.0" ExcludeAssets="runtime" />
+    <EmbeddedResource Include="Assets/*.b64" />
   </ItemGroup>
 
   <Target Name="ValidateFusionReferences" BeforeTargets="ResolveReferences">
