@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Reflection.Emit;
 using BepInEx.Logging;
 
 namespace EoUser.MetaVibora;
@@ -57,6 +58,9 @@ internal static class MetaViboraRuntime
         Patch(harmony, RuntimeAccess.FindRoleMethod(playerControlType, "CheckShapeshift", 2),
             nameof(CheckShapeshiftPrefix), nameof(CheckShapeshiftPostfix),
             "PlayerControl.CheckShapeshift");
+        PatchTranspiler(harmony,
+            RuntimeAccess.FindRoleMethod(playerControlType, "Shapeshift", 2),
+            nameof(ShapeshiftTranspiler), "PlayerControl.Shapeshift");
         Patch(harmony, RuntimeAccess.FindRoleMethod(roleBehaviourType, "KillAnimSpecialSetup", 3),
             null, nameof(KillAnimSpecialSetupPostfix), "RoleBehaviour.KillAnimSpecialSetup");
         Patch(harmony, RuntimeAccess.FindRoleMethod(gameManagerType, "GetDeadBody", 1),
@@ -98,6 +102,71 @@ internal static class MetaViboraRuntime
         {
             _log.LogWarning($"Could not apply hook {label}: {ex.GetBaseException().Message}");
         }
+    }
+
+    private static void PatchTranspiler(
+        HarmonyLib.Harmony harmony,
+        MethodInfo original,
+        string transpilerName,
+        string label)
+    {
+        if (original == null)
+        {
+            _log.LogWarning($"Transpiler target not found: {label}");
+            return;
+        }
+
+        MethodInfo transpiler = typeof(MetaViboraRuntime).GetMethod(
+            transpilerName, BindingFlags.Static | BindingFlags.NonPublic);
+
+        if (transpiler == null)
+        {
+            _log.LogError($"Transpiler method not found: {transpilerName}");
+            return;
+        }
+
+        try
+        {
+            harmony.Patch(original, transpiler: new HarmonyLib.HarmonyMethod(transpiler));
+            _log.LogInfo($"Transpiler installed: {label}");
+        }
+        catch (Exception ex)
+        {
+            _log.LogWarning($"Could not install transpiler {label}: {ex.GetBaseException().Message}");
+        }
+    }
+
+    private static IEnumerable<HarmonyLib.CodeInstruction> ShapeshiftTranspiler(
+        IEnumerable<HarmonyLib.CodeInstruction> instructions)
+    {
+        Type shapeshifterType = RuntimeAccess.FindType("ShapeshifterRole");
+        MethodInfo originalSetEvidence = RuntimeAccess.FindRoleMethod(
+            shapeshifterType, "SetEvidence", 0);
+        MethodInfo safeSetEvidence = typeof(MetaViboraRuntime).GetMethod(
+            nameof(SafeSetEvidence), AnyStatic);
+
+        foreach (HarmonyLib.CodeInstruction instruction in instructions)
+        {
+            if (originalSetEvidence != null &&
+                instruction.operand is MethodInfo called &&
+                called.Name == originalSetEvidence.Name &&
+                called.DeclaringType == originalSetEvidence.DeclaringType)
+            {
+                yield return new HarmonyLib.CodeInstruction(OpCodes.Call, safeSetEvidence);
+                continue;
+            }
+
+            yield return instruction;
+        }
+    }
+
+    private static void SafeSetEvidence(object role)
+    {
+        if (role == null || !string.Equals(
+            role.GetType().Name, "ShapeshifterRole", StringComparison.Ordinal))
+            return;
+
+        InvokeBest(role, "SetEvidence");
     }
 
     private static HarmonyLib.HarmonyMethod CreatePatchMethod(string name)
@@ -300,7 +369,10 @@ internal static class MetaViboraRuntime
     {
         object player = RuntimeAccess.GetLocalPlayer();
         if (!CanUseAbility(player))
+        {
+            _log.LogWarning("Metamorfar button pressed, but the local player is not currently able to use an ability.");
             return;
+        }
 
         if (IsShapeshifted(player))
         {
@@ -314,13 +386,19 @@ internal static class MetaViboraRuntime
         }
 
         if (_shapeCooldownRemaining > 0f)
+        {
+            _log.LogInfo($"Metamorfar is cooling down: {_shapeCooldownRemaining:0.0}s.");
             return;
+        }
 
         object netTransform = RuntimeAccess.ReadMember(player, "NetTransform");
         InvokeBest(netTransform, "Halt");
 
         if (!OpenShapeshifterMenu())
+        {
+            _log.LogWarning("Metamorfar button was pressed, but the native Shapeshifter menu could not be opened.");
             return;
+        }
 
         _shapeDurationRemaining = GetRoleFloat("ShapeshifterDuration", 15f);
         _log.LogInfo("MetaVibora: original Shapeshifter target-selection menu opened from Viper's secondary button.");
@@ -611,9 +689,32 @@ internal static class MetaViboraRuntime
         if (shaped != _shapeVisualActive)
         {
             if (shaped)
+            {
                 InvokeBest(button, "SetSecondImage", settings);
+                Type stringNames = RuntimeAccess.FindType("StringNames");
+                object undoText = null;
+                try
+                {
+                    if (stringNames != null)
+                        undoText = Enum.Parse(stringNames, "ShapeshiftAbilityUndo", true);
+                }
+                catch
+                {
+                    // Keep the original label when this game build has no matching enum entry.
+                }
+
+                object translation = RuntimeAccess.ReadStaticMember(
+                    RuntimeAccess.FindType("TranslationController"), "Instance");
+                object localized = undoText == null
+                    ? null
+                    : InvokeBest(translation, "GetString", undoText);
+                if (localized != null && !Equals(localized, InvokeFailure.Value))
+                    InvokeBest(button, "OverrideText", Convert.ToString(localized));
+            }
             else
+            {
                 InvokeBest(button, "SetFromSettings", settings);
+            }
 
             _shapeVisualActive = shaped;
         }
