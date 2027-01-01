@@ -9,7 +9,7 @@ public sealed class MetaViboraPlugin : BasePlugin
 {
     public const string PluginGuid = "com.eouser.metavibora";
     public const string PluginName = "MetaVibora";
-    public const string PluginVersion = "0.3.1";
+    public const string PluginVersion = "0.3.2";
 
     private Harmony _harmony;
 
