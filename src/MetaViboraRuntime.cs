@@ -255,8 +255,9 @@ internal static class MetaViboraRuntime
             if (texture == null || !LoadTextureBytes(texture, imageBytes))
                 throw new InvalidOperationException("Unity could not decode the embedded PNG.");
 
-            int width = Convert.ToInt32(RuntimeAccess.ReadMember(texture, "width"));
-            int height = Convert.ToInt32(RuntimeAccess.ReadMember(texture, "height"));
+            object loadedTexture = texture;
+            int width = Convert.ToInt32(RuntimeAccess.ReadMember(loadedTexture, "width"));
+            int height = Convert.ToInt32(RuntimeAccess.ReadMember(loadedTexture, "height"));
 
             object rect = Activator.CreateInstance(
                 rectType, new object[] { 0f, 0f, (float)width, (float)height });
@@ -269,7 +270,7 @@ internal static class MetaViboraRuntime
                 {
                     ParameterInfo[] p = m.GetParameters();
                     return p.Length >= 3 &&
-                        p[0].ParameterType.IsInstanceOfType(texture) &&
+                        p[0].ParameterType.IsInstanceOfType(loadedTexture) &&
                         p[1].ParameterType.IsInstanceOfType(rect) &&
                         p[2].ParameterType.IsInstanceOfType(pivot);
                 })
@@ -281,7 +282,7 @@ internal static class MetaViboraRuntime
 
             ParameterInfo[] parameters = create.GetParameters();
             object[] args = new object[parameters.Length];
-            args[0] = texture;
+            args[0] = loadedTexture;
             args[1] = rect;
             args[2] = pivot;
 
