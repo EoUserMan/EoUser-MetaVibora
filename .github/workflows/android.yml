@@ -1,0 +1,71 @@
+name: Build MetaVibora Android DLL
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout MetaVibora
+        uses: actions/checkout@v4
+
+      - name: Set up .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Get BepInEx Fusion source
+        run: |
+          git clone --depth 1 --branch master https://github.com/All-Of-Us-Mods/BepInExFusion.git "$RUNNER_TEMP/BepInExFusion"
+
+      - name: Build BepInEx Fusion IL2CPP references
+        run: |
+          dotnet build "$RUNNER_TEMP/BepInExFusion/BepInEx.sln" -c Release_Unity --nologo
+
+      - name: Locate runtime reference assemblies
+        id: refs
+        shell: bash
+        run: |
+          set -euo pipefail
+          FUSION="$RUNNER_TEMP/BepInExFusion"
+
+          IL2CPP_DLL="$(find "$FUSION" -type f -name 'BepInEx.Unity.IL2CPP.dll' -print -quit)"
+          CORE_DLL="$(find "$FUSION" -type f -path '*/netstandard2.0/BepInEx.Core.dll' -print -quit)"
+          if [ -z "$CORE_DLL" ]; then
+            CORE_DLL="$(find "$FUSION" -type f -name 'BepInEx.Core.dll' -print -quit)"
+          fi
+
+          test -n "$IL2CPP_DLL" && test -f "$IL2CPP_DLL"
+          test -n "$CORE_DLL" && test -f "$CORE_DLL"
+          echo "IL2CPP_DLL=$IL2CPP_DLL" >> "$GITHUB_ENV"
+          echo "CORE_DLL=$CORE_DLL" >> "$GITHUB_ENV"
+          echo "Using $IL2CPP_DLL"
+          echo "Using $CORE_DLL"
+
+      - name: Build MetaVibora
+        run: |
+          dotnet build src/MetaVibora.csproj -c Release --nologo \
+            -p:BepInExUnityIL2CPP="$IL2CPP_DLL" \
+            -p:BepInExCore="$CORE_DLL"
+
+      - name: Package plugin
+        run: |
+          mkdir -p dist
+          cp src/bin/Release/net10.0/MetaVibora.dll dist/MetaVibora.dll
+          cp README.md dist/README.txt
+          cd dist
+          zip -9 MetaVibora-Android.zip MetaVibora.dll README.txt
+
+      - name: Upload Android DLL
+        uses: actions/upload-artifact@v4
+        with:
+          name: MetaVibora-Android
+          path: dist/MetaVibora-Android.zip
+          if-no-files-found: error
+          retention-days: 30
