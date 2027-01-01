@@ -556,7 +556,7 @@ internal static class MetaViboraRuntime
 
         object data = RuntimeAccess.ReadMember(__instance, "Data");
         object role = RuntimeAccess.ReadMember(data, "Role");
-        if (ReferenceEquals(role, _activeRole))
+        if (SameObject(role, _activeRole))
             WriteMember(role, "Role", __state);
     }
 
@@ -579,7 +579,7 @@ internal static class MetaViboraRuntime
         try
         {
             if (_mode != SecondaryMode.ShapeshifterGetsViper ||
-                !ReferenceEquals(__instance, _activeRole) ||
+                !SameObject(__instance, _activeRole) ||
                 _pendingViperKillTargetId == null ||
                 __args == null || __args.Length < 3)
                 return;
