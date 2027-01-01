@@ -8,6 +8,7 @@ internal static class MetaViboraPatches
 {
     private static ManualLogSource _log;
     private static bool _missingViperRoleLogged;
+    private static bool _missingKillHookLogged;
 
     public static void Install(Harmony harmony, ManualLogSource log)
     {
@@ -17,53 +18,65 @@ internal static class MetaViboraPatches
         Type roleManager = RuntimeAccess.FindType("RoleManager");
         Type shapeshifterRole = RuntimeAccess.FindType("ShapeshifterRole");
 
-        MethodInfo setRole = null;
-        if (roleManager != null)
-        {
-            setRole = roleManager.GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
-                .FirstOrDefault(m =>
-                {
-                    ParameterInfo[] p = m.GetParameters();
-                    return m.Name == "SetRole" && p.Length == 2 &&
-                           p[1].ParameterType.IsEnum &&
-                           p[1].ParameterType.Name.Contains("RoleTypes", StringComparison.Ordinal);
-                });
+        // RoleManager.SetRole has differed between game builds. Find the RoleTypes
+        // argument by its type instead of assuming it is argument 1.
+        MethodInfo setRole = roleManager?.GetMethods(
+                BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)
+            .FirstOrDefault(m =>
+            {
+                ParameterInfo[] p = m.GetParameters();
+                return m.Name == "SetRole" &&
+                       p.Length == 2 &&
+                       p.Any(x => IsRoleTypes(x.ParameterType));
+            });
 
-            Patch(harmony, setRole, nameof(RoleManagerSetRolePrefix), "RoleManager.SetRole");
-        }
+        Patch(harmony, setRole, nameof(RoleManagerSetRolePrefix), "RoleManager.SetRole");
 
-        MethodInfo rpcSetRole = null;
-        if (playerControl != null)
-        {
-            rpcSetRole = playerControl.GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
-                .FirstOrDefault(m =>
-                {
-                    ParameterInfo[] p = m.GetParameters();
-                    return m.Name == "RpcSetRole" && p.Length == 2 &&
-                           p[0].ParameterType.IsEnum &&
-                           p[0].ParameterType.Name.Contains("RoleTypes", StringComparison.Ordinal);
-                });
+        // RpcSetRole is the second assignment path used by PlayerControl.
+        MethodInfo rpcSetRole = playerControl?.GetMethods(
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+            .FirstOrDefault(m =>
+            {
+                ParameterInfo[] p = m.GetParameters();
+                return m.Name == "RpcSetRole" &&
+                       p.Length == 2 &&
+                       p.Any(x => IsRoleTypes(x.ParameterType));
+            });
 
-            Patch(harmony, rpcSetRole, nameof(PlayerRpcSetRolePrefix), "PlayerControl.RpcSetRole");
-        }
+        Patch(harmony, rpcSetRole, nameof(PlayerRpcSetRolePrefix), "PlayerControl.RpcSetRole");
 
-        MethodInfo killSetup = RuntimeAccess.FindRoleMethod(shapeshifterRole, "KillAnimSpecialSetup", 3);
-        Patch(harmony, killSetup, nameof(ShapeshifterKillSetupPrefix), "ShapeshifterRole.KillAnimSpecialSetup");
+        // The Shapeshifter keeps its original native transform ability.
+        // Viper's original special ability is its kill/body-dissolve behavior:
+        // it is invoked from KillAnimSpecialSetup, not a separate ability button.
+        MethodInfo killSetup = RuntimeAccess.FindRoleMethod(
+            shapeshifterRole, "KillAnimSpecialSetup", 3);
+        Patch(harmony, killSetup, nameof(ShapeshifterKillSetupPrefix),
+            "ShapeshifterRole.KillAnimSpecialSetup");
 
-        MethodInfo niceNameGetter = RuntimeAccess.FindRoleMethod(shapeshifterRole, "get_NiceName", 0);
+        MethodInfo niceNameGetter = RuntimeAccess.FindRoleMethod(
+            shapeshifterRole, "get_NiceName", 0);
         if (niceNameGetter != null && niceNameGetter.ReturnType == typeof(string))
-            Patch(harmony, niceNameGetter, nameof(NiceNamePostfix), "ShapeshifterRole.NiceName");
+            Patch(harmony, niceNameGetter, nameof(NiceNamePostfix),
+                "ShapeshifterRole.NiceName");
 
-        if (setRole == null && rpcSetRole == null)
-            _log.LogWarning("Could not find a supported role-assignment method. Role conversion is disabled for this game build.");
+        if (setRole == null)
+            _log.LogWarning("RoleManager.SetRole(RoleTypes, ...) was not found; the RPC assignment hook will be used if available.");
+
+        if (rpcSetRole == null)
+            _log.LogWarning("PlayerControl.RpcSetRole(...RoleTypes...) was not found.");
 
         if (killSetup == null)
-            _log.LogWarning("Could not find the inherited kill setup method. Viper dissolve integration is not active.");
+            _log.LogWarning("Could not find the Shapeshifter kill setup hook. The Viper dissolve behavior cannot be combined on this build.");
 
         _log.LogInfo("MetaVibora patches installed.");
     }
 
-    private static void Patch(Harmony harmony, MethodInfo original, string patchName, string label)
+    private static bool IsRoleTypes(Type type)
+        => type != null && type.IsEnum &&
+           type.Name.Contains("RoleTypes", StringComparison.Ordinal);
+
+    private static void Patch(
+        Harmony harmony, MethodInfo original, string patchName, string label)
     {
         if (original == null)
         {
@@ -72,8 +85,7 @@ internal static class MetaViboraPatches
         }
 
         MethodInfo patch = typeof(MetaViboraPatches).GetMethod(
-            patchName,
-            BindingFlags.Static | BindingFlags.NonPublic);
+            patchName, BindingFlags.Static | BindingFlags.NonPublic);
 
         if (patch == null)
         {
@@ -87,62 +99,76 @@ internal static class MetaViboraPatches
             prefix: isPostfix ? null : new HarmonyMethod(patch),
             postfix: isPostfix ? new HarmonyMethod(patch) : null);
 
-        _log.LogInfo($"Patched {label}.");
+        _log.LogInfo($"Patched {label}: {original.DeclaringType?.FullName}.{original.Name}");
     }
 
-    private static void RoleManagerSetRolePrefix(object[] __args)
-    {
-        if (__args == null || __args.Length < 2)
-            return;
-
-        TryConvertLocalViper(__args[0], __args, 1);
-    }
+    private static void RoleManagerSetRolePrefix(object __instance, object[] __args)
+        => TryConvertLocalViper(__instance, __args, "RoleManager.SetRole");
 
     private static void PlayerRpcSetRolePrefix(object __instance, object[] __args)
-    {
-        if (__args == null || __args.Length < 1)
-            return;
+        => TryConvertLocalViper(__instance, __args, "PlayerControl.RpcSetRole");
 
-        TryConvertLocalViper(__instance, __args, 0);
-    }
-
-    private static void TryConvertLocalViper(object player, object[] args, int roleIndex)
+    private static void TryConvertLocalViper(
+        object __instance, object[] args, string source)
     {
         try
         {
-            if (!RuntimeAccess.IsFreePlay() || !RuntimeAccess.IsLocalPlayer(player))
+            if (!RuntimeAccess.IsFreePlay() || args == null)
+                return;
+
+            int roleIndex = Array.FindIndex(args, value =>
+                value != null && IsRoleTypes(value.GetType()));
+
+            if (roleIndex < 0)
+                return;
+
+            // The player can be the method instance (RpcSetRole) or another argument
+            // (RoleManager.SetRole). Check both shapes instead of assuming an order.
+            bool isLocalAssignment = RuntimeAccess.IsLocalPlayer(__instance);
+            for (int i = 0; i < args.Length && !isLocalAssignment; i++)
+            {
+                if (i != roleIndex)
+                    isLocalAssignment = RuntimeAccess.IsLocalPlayer(args[i]);
+            }
+
+            if (!isLocalAssignment)
                 return;
 
             object requestedRole = args[roleIndex];
-            if (requestedRole == null ||
-                !string.Equals(requestedRole.ToString(), "Viper", StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(requestedRole.ToString(), "Viper",
+                    StringComparison.OrdinalIgnoreCase))
                 return;
 
-            Type enumType = requestedRole.GetType();
-            object shapeshifter = Enum.Parse(enumType, "Shapeshifter", ignoreCase: true);
+            object shapeshifter = Enum.Parse(
+                requestedRole.GetType(), "Shapeshifter", ignoreCase: true);
             args[roleIndex] = shapeshifter;
 
-            _log.LogInfo("FreePlay: local Viper assignment converted to Shapeshifter. Viper dissolve will be applied by the kill hook.");
+            _log.LogInfo(
+                $"FreePlay: local Viper assignment intercepted through {source}; " +
+                "using Shapeshifter's native transform and adding Viper's native kill dissolve.");
         }
         catch (Exception ex)
         {
-            _log.LogError($"Could not convert local Viper role: {ex}");
+            _log.LogError($"Could not combine local Viper assignment through {source}: {ex}");
         }
     }
 
-    private static void ShapeshifterKillSetupPrefix(object __instance, object[] __args)
+    private static void ShapeshifterKillSetupPrefix(
+        object __instance, object[] __args)
     {
         try
         {
-            if (__instance == null || __args == null || __args.Length < 3)
+            if (__instance == null || __args == null || __args.Length != 3)
                 return;
 
             if (!RuntimeAccess.IsFreePlay() ||
-                !string.Equals(__instance.GetType().Name, "ShapeshifterRole", StringComparison.Ordinal))
+                !string.Equals(__instance.GetType().Name, "ShapeshifterRole",
+                    StringComparison.Ordinal))
                 return;
 
-            object rolePlayer = RuntimeAccess.ReadMember(__instance, "Player");
-            if (!RuntimeAccess.IsLocalPlayer(rolePlayer) || !RuntimeAccess.IsLocalPlayer(__args[1]))
+            // The local player must be one of the PlayerControl arguments (the killer).
+            bool localPlayerIsInvolved = __args.Any(RuntimeAccess.IsLocalPlayer);
+            if (!localPlayerIsInvolved)
                 return;
 
             Type viperType = RuntimeAccess.FindType("ViperRole");
@@ -152,28 +178,37 @@ internal static class MetaViboraPatches
                 if (!_missingViperRoleLogged)
                 {
                     _missingViperRoleLogged = true;
-                    _log.LogWarning("ViperRole runtime object was not found. Shapeshifter remains usable, but Viper dissolve cannot be invoked yet.");
+                    _log.LogWarning(
+                        "The game's ViperRole object was not available. " +
+                        "The transform ability stays native, but dissolve cannot run.");
                 }
                 return;
             }
 
-            MethodInfo viperKillSetup = RuntimeAccess.FindRoleMethod(viperType, "KillAnimSpecialSetup", 3);
+            MethodInfo viperKillSetup = RuntimeAccess.FindRoleMethod(
+                viperType, "KillAnimSpecialSetup", 3);
             if (viperKillSetup == null)
             {
-                _log.LogWarning("ViperRole.KillAnimSpecialSetup was not found.");
+                if (!_missingKillHookLogged)
+                {
+                    _missingKillHookLogged = true;
+                    _log.LogWarning("ViperRole.KillAnimSpecialSetup was not found.");
+                }
                 return;
             }
 
-            // Reuse the game's native Viper body-dissolve setup.
+            // Reuse the original Viper setup and its original arguments. The method
+            // configures the game's ViperDeadBody; no custom dissolve animation is made.
             viperKillSetup.Invoke(viperRole, __args);
+            _log.LogDebug("Applied the original Viper dissolve setup to the local Shapeshifter kill.");
         }
         catch (TargetInvocationException ex)
         {
-            _log.LogError($"Viper dissolve invocation failed: {ex.InnerException ?? ex}");
+            _log.LogError($"Original Viper dissolve setup failed: {ex.InnerException ?? ex}");
         }
         catch (Exception ex)
         {
-            _log.LogError($"Viper dissolve hook failed: {ex}");
+            _log.LogError($"Viper dissolve integration failed: {ex}");
         }
     }
 
@@ -182,7 +217,8 @@ internal static class MetaViboraPatches
         try
         {
             if (__instance != null &&
-                string.Equals(__instance.GetType().Name, "ShapeshifterRole", StringComparison.Ordinal) &&
+                string.Equals(__instance.GetType().Name, "ShapeshifterRole",
+                    StringComparison.Ordinal) &&
                 RuntimeAccess.IsFreePlay() &&
                 RuntimeAccess.IsLocalPlayer(RuntimeAccess.ReadMember(__instance, "Player")))
             {
