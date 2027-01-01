@@ -5,36 +5,80 @@ namespace EoUser.MetaVibora;
 
 internal static class MetaViboraRuntime
 {
+    private const BindingFlags AnyInstance =
+        BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
     private const BindingFlags AnyStatic =
         BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
 
+    private enum SecondaryMode
+    {
+        None,
+        ViperGetsShapeshifter,
+        ShapeshifterGetsViper
+    }
+
     private static ManualLogSource _log;
-    private static object _viperOwner;
-    private static object _metamorphRole;
+    private static object _activeRole;
+    private static object _shapeshifterPrefab;
+    private static object _viperPrefab;
+    private static object _metamorphSettings;
+    private static object _viperSettings;
+    private static object _viperDeadBodyPrefab;
+    private static object _pendingViperKillTargetId;
+    private static float _pendingViperKillExpiresAt;
+    private static float _shapeCooldownRemaining;
+    private static float _shapeDurationRemaining;
+    private static float _viperCopyCooldownRemaining;
+    private static bool _shapeVisualActive;
+    private static bool _allowMetaShiftCheck;
     private static bool _setupWarningLogged;
+    private static SecondaryMode _mode;
 
     public static void Install(HarmonyLib.Harmony harmony, ManualLogSource log)
     {
         _log = log;
 
         Type viperType = RuntimeAccess.FindType("ViperRole");
-        MethodInfo initialize = RuntimeAccess.FindRoleMethod(viperType, "Initialize", 1);
-        Patch(harmony, initialize, nameof(ViperInitializePostfix), true,
-            "ViperRole.Initialize");
+        Type shapeshifterType = RuntimeAccess.FindType("ShapeshifterRole");
+        Type roleBehaviourType = RuntimeAccess.FindType("RoleBehaviour");
+        Type playerControlType = RuntimeAccess.FindType("PlayerControl");
+        Type gameManagerType = RuntimeAccess.FindType("GameManager");
 
-        MethodInfo niceName = RuntimeAccess.FindRoleMethod(viperType, "get_NiceName", 0);
-        if (niceName != null && niceName.ReturnType == typeof(string))
-            Patch(harmony, niceName, nameof(ViperNiceNamePostfix), true,
-                "ViperRole.NiceName");
+        Patch(harmony, RuntimeAccess.FindRoleMethod(viperType, "Initialize", 1),
+            null, nameof(ViperInitializePostfix), "ViperRole.Initialize");
+        Patch(harmony, RuntimeAccess.FindRoleMethod(shapeshifterType, "Initialize", 1),
+            null, nameof(ShapeshifterInitializePostfix), "ShapeshifterRole.Initialize");
 
-        _log.LogInfo("MetaVibora runtime hooks installed. Viper role assignment is not replaced.");
+        Patch(harmony, RuntimeAccess.FindRoleMethod(roleBehaviourType, "UseSecondaryAbility", 0),
+            nameof(SecondaryAbilityPrefix), null, "RoleBehaviour.UseSecondaryAbility");
+        Patch(harmony, RuntimeAccess.FindRoleMethod(playerControlType, "CmdCheckShapeshift", 2),
+            nameof(CmdCheckShapeshiftPrefix), nameof(CmdCheckShapeshiftPostfix),
+            "PlayerControl.CmdCheckShapeshift");
+        Patch(harmony, RuntimeAccess.FindRoleMethod(playerControlType, "CheckShapeshift", 2),
+            nameof(CheckShapeshiftPrefix), nameof(CheckShapeshiftPostfix),
+            "PlayerControl.CheckShapeshift");
+        Patch(harmony, RuntimeAccess.FindRoleMethod(roleBehaviourType, "KillAnimSpecialSetup", 3),
+            null, nameof(KillAnimSpecialSetupPostfix), "RoleBehaviour.KillAnimSpecialSetup");
+        Patch(harmony, RuntimeAccess.FindRoleMethod(gameManagerType, "GetDeadBody", 1),
+            nameof(GetDeadBodyPrefix), null, "GameManager.GetDeadBody");
+
+        MethodInfo update = RuntimeAccess.FindRoleMethod(playerControlType, "FixedUpdate", 0);
+        if (update == null)
+            update = RuntimeAccess.FindRoleMethod(RuntimeAccess.FindType("HudManager"), "Update", 0);
+        Patch(harmony, update, null, nameof(UpdatePostfix), "PlayerControl.FixedUpdate / HudManager.Update");
+
+        MethodInfo viperNiceName = RuntimeAccess.FindRoleMethod(viperType, "get_NiceName", 0);
+        if (viperNiceName != null && viperNiceName.ReturnType == typeof(string))
+            Patch(harmony, viperNiceName, null, nameof(ViperNiceNamePostfix), "ViperRole.NiceName");
+
+        _log.LogInfo("MetaVibora hooks installed. No role component is cloned or initialized.");
     }
 
     private static void Patch(
         HarmonyLib.Harmony harmony,
         MethodInfo original,
-        string patchName,
-        bool postfix,
+        string prefixName,
+        string postfixName,
         string label)
     {
         if (original == null)
@@ -43,121 +87,613 @@ internal static class MetaViboraRuntime
             return;
         }
 
-        MethodInfo patch = typeof(MetaViboraRuntime).GetMethod(
-            patchName, BindingFlags.Static | BindingFlags.NonPublic);
-
-        if (patch == null)
-        {
-            _log.LogError($"Patch method not found: {patchName}");
-            return;
-        }
-
-        harmony.Patch(
-            original,
-            prefix: postfix ? null : new HarmonyLib.HarmonyMethod(patch),
-            postfix: postfix ? new HarmonyLib.HarmonyMethod(patch) : null);
-
+        HarmonyLib.HarmonyMethod prefix = CreatePatchMethod(prefixName);
+        HarmonyLib.HarmonyMethod postfix = CreatePatchMethod(postfixName);
+        harmony.Patch(original, prefix: prefix, postfix: postfix);
         _log.LogInfo($"Patched {label}: {original.DeclaringType?.FullName}.{original.Name}");
+    }
+
+    private static HarmonyLib.HarmonyMethod CreatePatchMethod(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+            return null;
+
+        MethodInfo method = typeof(MetaViboraRuntime).GetMethod(
+            name, BindingFlags.Static | BindingFlags.NonPublic);
+
+        if (method == null)
+            _log.LogError($"Patch method not found: {name}");
+
+        return method == null ? null : new HarmonyLib.HarmonyMethod(method);
     }
 
     private static void ViperInitializePostfix(object __instance, object[] __args)
     {
+        object player = __args?.FirstOrDefault(RuntimeAccess.IsLocalPlayer)
+            ?? RuntimeAccess.ReadMember(__instance, "Player");
+
+        if (!RuntimeAccess.IsFreePlay() || !RuntimeAccess.IsLocalPlayer(player))
+            return;
+
+        ConfigureSecondary(__instance, player, SecondaryMode.ViperGetsShapeshifter);
+    }
+
+    private static void ShapeshifterInitializePostfix(object __instance, object[] __args)
+    {
+        object player = __args?.FirstOrDefault(RuntimeAccess.IsLocalPlayer)
+            ?? RuntimeAccess.ReadMember(__instance, "Player");
+
+        if (!RuntimeAccess.IsFreePlay() || !RuntimeAccess.IsLocalPlayer(player))
+            return;
+
+        ConfigureSecondary(__instance, player, SecondaryMode.ShapeshifterGetsViper);
+    }
+
+    private static void ConfigureSecondary(object role, object player, SecondaryMode mode)
+    {
         try
         {
-            if (!RuntimeAccess.IsFreePlay() || __instance == null)
+            if (role == null || player == null)
                 return;
 
-            object player = __args?.FirstOrDefault(RuntimeAccess.IsLocalPlayer)
-                ?? RuntimeAccess.ReadMember(__instance, "Player");
+            if (!ReferenceEquals(_activeRole, role))
+                ResetRoleState();
 
-            if (!RuntimeAccess.IsLocalPlayer(player))
+            _activeRole = role;
+            _mode = mode;
+
+            if (!EnsureRoleAssets())
                 return;
 
-            EnsureMetamorphButton(__instance, player);
+            object settings = mode == SecondaryMode.ViperGetsShapeshifter
+                ? _metamorphSettings
+                : _viperSettings;
+
+            if (settings == null || !WriteMember(role, "SecondaryAbility", settings))
+            {
+                WarnSetup("Could not assign the native SecondaryAbility settings.");
+                return;
+            }
+
+            MethodInfo initializeSecondary = RuntimeAccess.FindRoleMethod(
+                role.GetType(), "InitializeSecondaryAbilityButton", 0);
+
+            if (initializeSecondary == null)
+            {
+                WarnSetup("RoleBehaviour.InitializeSecondaryAbilityButton was not found.");
+                return;
+            }
+
+            initializeSecondary.Invoke(role, null);
+            SetButtonFromSettings(role, settings);
+
+            _log.LogInfo(mode == SecondaryMode.ViperGetsShapeshifter
+                ? "MetaVibora: Viper keeps its native kill/dissolve behavior and receives the copied Shapeshifter ability in the secondary button."
+                : "MetaVibora: Shapeshifter keeps its native transformation and receives the copied Viper kill/dissolve ability in the secondary button.");
         }
         catch (Exception ex)
         {
-            _log.LogError($"Could not attach the Metamorfar ability to the local Viper: {ex}");
+            _log.LogError($"Could not configure the secondary ability: {ex}");
         }
     }
 
-    private static void EnsureMetamorphButton(object viperRole, object player)
+    private static bool EnsureRoleAssets()
     {
-        if (ReferenceEquals(_viperOwner, viperRole) && _metamorphRole != null)
-            return;
-
-        DestroyMetamorphRole();
-
         Type roleTypes = RuntimeAccess.FindType("RoleTypes");
         if (roleTypes == null)
         {
             WarnSetup("RoleTypes was not found.");
-            return;
+            return false;
         }
 
         object shapeshifterEnum;
+        object viperEnum;
+
         try
         {
-            shapeshifterEnum = Enum.Parse(roleTypes, "Shapeshifter", ignoreCase: true);
+            shapeshifterEnum = Enum.Parse(roleTypes, "Shapeshifter", true);
+            viperEnum = Enum.Parse(roleTypes, "Viper", true);
         }
         catch (Exception ex)
         {
-            WarnSetup($"Could not resolve RoleTypes.Shapeshifter: {ex.Message}");
+            WarnSetup($"Could not resolve the native role IDs: {ex.Message}");
+            return false;
+        }
+
+        _shapeshifterPrefab ??= RuntimeAccess.FindRoleInstance("ShapeshifterRole", shapeshifterEnum);
+        _viperPrefab ??= RuntimeAccess.FindRoleInstance("ViperRole", viperEnum);
+
+        if (_shapeshifterPrefab == null || _viperPrefab == null)
+        {
+            WarnSetup("The original ShapeshifterRole or ViperRole asset was not found.");
+            return false;
+        }
+
+        object shapeshifterAbility = RuntimeAccess.ReadMember(_shapeshifterPrefab, "Ability");
+        if (shapeshifterAbility == null)
+        {
+            WarnSetup("The original Shapeshifter ability settings are missing.");
+            return false;
+        }
+
+        if (_metamorphSettings == null)
+            _metamorphSettings = InstantiateUnityObject(shapeshifterAbility);
+
+        if (_viperSettings == null)
+        {
+            _viperSettings = InstantiateUnityObject(shapeshifterAbility);
+            object viperSprite = RuntimeAccess.ReadMember(_viperPrefab, "killSprite");
+            Type stringNames = RuntimeAccess.FindType("StringNames");
+            object viperText = null;
+
+            try
+            {
+                if (stringNames != null)
+                    viperText = Enum.Parse(stringNames, "ViperAbility", true);
+            }
+            catch
+            {
+                // The game build may use a different localization enum name.
+            }
+
+            if (_viperSettings == null || viperSprite == null || viperText == null ||
+                !WriteMember(_viperSettings, "Image", viperSprite) ||
+                !WriteMember(_viperSettings, "SecondImage", viperSprite) ||
+                !WriteMember(_viperSettings, "Text", viperText))
+            {
+                WarnSetup("Could not construct the copied Viper button settings from the game's original icon and label.");
+                return false;
+            }
+        }
+
+        EnsureViperDeadBodyPrefab();
+        return _metamorphSettings != null && _viperSettings != null;
+    }
+
+    private static void EnsureViperDeadBodyPrefab()
+    {
+        if (_viperDeadBodyPrefab != null || _viperPrefab == null)
+            return;
+
+        object gameManager = RuntimeAccess.ReadStaticMember(
+            RuntimeAccess.FindType("GameManager"), "Instance");
+
+        object body = InvokeBest(gameManager, "GetDeadBody", _viperPrefab);
+        Type viperBodyType = RuntimeAccess.FindType("ViperDeadBody");
+
+        if (body != null && viperBodyType != null && viperBodyType.IsInstanceOfType(body))
+            _viperDeadBodyPrefab = body;
+        else
+            _log.LogWarning("The Viper body prefab could not be resolved as ViperDeadBody; copied Viper kills may not dissolve.");
+    }
+
+    private static bool SecondaryAbilityPrefix(object __instance)
+    {
+        if (!RuntimeAccess.IsFreePlay() || __instance == null ||
+            !ReferenceEquals(__instance, _activeRole))
+            return true;
+
+        if (_mode == SecondaryMode.ViperGetsShapeshifter)
+        {
+            UseCopiedShapeshifterAbility(__instance);
+            return false;
+        }
+
+        if (_mode == SecondaryMode.ShapeshifterGetsViper)
+        {
+            UseCopiedViperAbility();
+            return false;
+        }
+
+        return true;
+    }
+
+    private static void UseCopiedShapeshifterAbility(object viperRole)
+    {
+        object player = RuntimeAccess.GetLocalPlayer();
+        if (!CanUseAbility(player))
+            return;
+
+        if (IsShapeshifted(player))
+        {
+            InvokeBest(player, "NetTransform.Halt");
+            InvokeBest(RuntimeAccess.ReadMember(player, "NetTransform"), "Halt");
+            InvokeBest(player, "CmdCheckRevertShapeshift", true);
+            _shapeDurationRemaining = 0f;
+            _shapeCooldownRemaining = GetRoleFloat("ShapeshifterCooldown", 30f);
+            _shapeVisualActive = false;
+            UpdateMetamorphButton(viperRole, false);
             return;
         }
 
-        object prefab = RuntimeAccess.FindRoleInstance("ShapeshifterRole", shapeshifterEnum);
-        if (prefab == null)
+        if (_shapeCooldownRemaining > 0f)
+            return;
+
+        object netTransform = RuntimeAccess.ReadMember(player, "NetTransform");
+        InvokeBest(netTransform, "Halt");
+
+        if (!OpenShapeshifterMenu())
+            return;
+
+        _shapeDurationRemaining = GetRoleFloat("ShapeshifterDuration", 15f);
+        _log.LogInfo("MetaVibora: original Shapeshifter target-selection menu opened from Viper's secondary button.");
+    }
+
+    private static bool OpenShapeshifterMenu()
+    {
+        try
         {
-            WarnSetup("The native ShapeshifterRole template was not available.");
+            if (_shapeshifterPrefab == null)
+                return false;
+
+            Type minigameType = RuntimeAccess.FindType("Minigame");
+            if (RuntimeAccess.ReadStaticMember(minigameType, "Instance") != null)
+                return false;
+
+            object menuPrefab = RuntimeAccess.ReadMember(_shapeshifterPrefab, "ShapeshifterMenu");
+            object menu = InstantiateUnityObject(menuPrefab);
+            if (menu == null)
+                return false;
+
+            Type cameraType = RuntimeAccess.FindType("Camera");
+            object camera = RuntimeAccess.ReadStaticMember(cameraType, "main");
+            object cameraTransform = RuntimeAccess.ReadMember(camera, "transform");
+            object menuTransform = RuntimeAccess.ReadMember(menu, "transform");
+
+            if (cameraTransform != null && menuTransform != null)
+            {
+                InvokeBest(menuTransform, "SetParent", cameraTransform, false);
+                Type vector3Type = RuntimeAccess.FindType("Vector3");
+                object position = vector3Type == null
+                    ? null
+                    : Activator.CreateInstance(vector3Type, new object[] { 0f, 0f, -50f });
+
+                if (position != null)
+                    WriteMember(menuTransform, "localPosition", position);
+            }
+
+            MethodInfo begin = RuntimeAccess.FindRoleMethod(menu.GetType(), "Begin", 1);
+            if (begin == null)
+            {
+                DestroyUnityObject(menu);
+                WarnSetup("ShapeshifterMinigame.Begin(PlayerTask) was not found.");
+                return false;
+            }
+
+            begin.Invoke(menu, new object[] { null });
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _log.LogError($"Could not open the native Shapeshifter menu: {ex}");
+            return false;
+        }
+    }
+
+    private static void UseCopiedViperAbility()
+    {
+        object player = RuntimeAccess.GetLocalPlayer();
+        if (!CanUseAbility(player))
+            return;
+
+        object hud = RuntimeAccess.ReadStaticMember(RuntimeAccess.FindType("HudManager"), "Instance");
+        object killButton = RuntimeAccess.ReadMember(hud, "KillButton");
+        object target = RuntimeAccess.ReadMember(killButton, "Target");
+
+        if (target == null || ReadBool(killButton, "IsOnCooldown") ||
+            !ReadBool(killButton, "CanInteract"))
+            return;
+
+        EnsureViperDeadBodyPrefab();
+        if (_viperDeadBodyPrefab == null)
+            return;
+
+        _pendingViperKillTargetId = RuntimeAccess.ReadMember(target, "PlayerId");
+        _pendingViperKillExpiresAt = RealtimeSeconds() + 5f;
+
+        object result = InvokeBest(player, "CmdCheckMurder", target);
+        if (result == InvokeFailure.Value)
+        {
+            _pendingViperKillTargetId = null;
             return;
         }
 
-        object clone = InstantiateUnityObject(prefab);
-        if (clone == null)
-        {
-            WarnSetup("Unity could not clone the native ShapeshifterRole template.");
+        _viperCopyCooldownRemaining = GetGameFloat("KillCooldown", 30f);
+        _log.LogInfo("MetaVibora: copied Viper kill requested with the native kill check.");
+    }
+
+    private static bool CanUseAbility(object player)
+    {
+        if (player == null || !RuntimeAccess.IsLocalPlayer(player))
+            return false;
+
+        object data = RuntimeAccess.ReadMember(player, "Data");
+        if (ReadBool(data, "IsDead") || !ReadBool(player, "moveable"))
+            return false;
+
+        Type minigameType = RuntimeAccess.FindType("Minigame");
+        if (RuntimeAccess.ReadStaticMember(minigameType, "Instance") != null)
+            return false;
+
+        return true;
+    }
+
+    private static void CmdCheckShapeshiftPrefix(object __instance)
+    {
+        _allowMetaShiftCheck =
+            RuntimeAccess.IsFreePlay() &&
+            RuntimeAccess.IsLocalPlayer(__instance) &&
+            _mode == SecondaryMode.ViperGetsShapeshifter &&
+            ReferenceEquals(RuntimeAccess.ReadMember(__instance, "Data") is object data
+                ? RuntimeAccess.ReadMember(data, "Role")
+                : null, _activeRole);
+    }
+
+    private static void CmdCheckShapeshiftPostfix()
+    {
+        _allowMetaShiftCheck = false;
+    }
+
+    private static void CheckShapeshiftPrefix(object __instance, out object __state)
+    {
+        __state = null;
+        if (!_allowMetaShiftCheck || !RuntimeAccess.IsLocalPlayer(__instance))
             return;
-        }
+
+        object data = RuntimeAccess.ReadMember(__instance, "Data");
+        object role = RuntimeAccess.ReadMember(data, "Role");
+        if (role == null || !ReferenceEquals(role, _activeRole))
+            return;
+
+        Type roleTypes = RuntimeAccess.FindType("RoleTypes");
+        if (roleTypes == null)
+            return;
 
         try
         {
-            MethodInfo initialize = RuntimeAccess.FindRoleMethod(
-                clone.GetType(), "Initialize", 1);
+            __state = RuntimeAccess.ReadMember(role, "Role");
+            object shapeshifterEnum = Enum.Parse(roleTypes, "Shapeshifter", true);
+            WriteMember(role, "Role", shapeshifterEnum);
+        }
+        catch (Exception ex)
+        {
+            __state = null;
+            _log.LogWarning($"Could not temporarily validate the Viper's native shapeshift request: {ex.Message}");
+        }
+    }
 
-            if (initialize == null ||
-                !initialize.GetParameters()[0].ParameterType.IsInstanceOfType(player))
+    private static void CheckShapeshiftPostfix(object __instance, object __state)
+    {
+        if (__state == null || !RuntimeAccess.IsLocalPlayer(__instance))
+            return;
+
+        object data = RuntimeAccess.ReadMember(__instance, "Data");
+        object role = RuntimeAccess.ReadMember(data, "Role");
+        if (ReferenceEquals(role, _activeRole))
+            WriteMember(role, "Role", __state);
+    }
+
+    private static bool GetDeadBodyPrefix(object __instance, object[] __args, ref object __result)
+    {
+        if (_pendingViperKillTargetId == null ||
+            RealtimeSeconds() > _pendingViperKillExpiresAt ||
+            _mode != SecondaryMode.ShapeshifterGetsViper ||
+            _viperDeadBodyPrefab == null ||
+            __args == null || __args.Length == 0 ||
+            !ReferenceEquals(__args[0], _activeRole))
+            return true;
+
+        __result = _viperDeadBodyPrefab;
+        return false;
+    }
+
+    private static void KillAnimSpecialSetupPostfix(object __instance, object[] __args)
+    {
+        try
+        {
+            if (_mode != SecondaryMode.ShapeshifterGetsViper ||
+                !ReferenceEquals(__instance, _activeRole) ||
+                _pendingViperKillTargetId == null ||
+                __args == null || __args.Length < 3)
+                return;
+
+            object deadBody = __args[0];
+            object killer = __args[1];
+            object victim = __args[2];
+            object victimId = RuntimeAccess.ReadMember(victim, "PlayerId");
+
+            if (!Equals(victimId, _pendingViperKillTargetId) ||
+                !RuntimeAccess.IsLocalPlayer(killer))
+                return;
+
+            Type viperBodyType = RuntimeAccess.FindType("ViperDeadBody");
+            if (viperBodyType == null || !viperBodyType.IsInstanceOfType(deadBody))
             {
-                DestroyUnityObject(clone);
-                WarnSetup("The cloned ShapeshifterRole has no compatible Initialize(PlayerControl) method.");
+                _log.LogWarning("The copied Viper kill used a body that is not ViperDeadBody; dissolve effect was skipped.");
+                _pendingViperKillTargetId = null;
                 return;
             }
 
-            initialize.Invoke(clone, new[] { player });
+            MethodInfo setup = RuntimeAccess.FindRoleMethod(viperBodyType, "SetupViperInfo", 3);
+            if (setup == null)
+            {
+                _log.LogWarning("ViperDeadBody.SetupViperInfo was not found.");
+                _pendingViperKillTargetId = null;
+                return;
+            }
 
-            _viperOwner = viperRole;
-            _metamorphRole = clone;
-
-            _log.LogInfo(
-                "MetaVibora: local Viper kept its original ViperRole. " +
-                "A native ShapeshifterRole helper was initialized for the same player " +
-                "to create the additional Metamorfar button.");
-        }
-        catch (TargetInvocationException ex)
-        {
-            DestroyUnityObject(clone);
-            _log.LogError(
-                $"Native ShapeshifterRole initialization failed: {ex.InnerException ?? ex}");
+            float dissolveTime = GetRoleFloat("ViperDissolveTime", 5f);
+            setup.Invoke(deadBody, new object[] { dissolveTime, killer, victim });
+            _pendingViperKillTargetId = null;
+            _log.LogInfo("MetaVibora: native Viper dissolve effect applied to the copied kill.");
         }
         catch (Exception ex)
         {
-            DestroyUnityObject(clone);
-            _log.LogError($"Could not initialize the Metamorfar button: {ex}");
+            _pendingViperKillTargetId = null;
+            _log.LogError($"Could not apply the copied Viper dissolve effect: {ex}");
+        }
+    }
+
+    private static void UpdatePostfix(object __instance)
+    {
+        if (__instance != null && RuntimeAccess.FindType("PlayerControl")?.IsInstanceOfType(__instance) == true)
+        {
+            if (!RuntimeAccess.IsLocalPlayer(__instance))
+                return;
+        }
+        else if (__instance != null && RuntimeAccess.FindType("HudManager")?.IsInstanceOfType(__instance) != true)
+        {
+            return;
+        }
+
+        if (!RuntimeAccess.IsFreePlay())
+            return;
+
+        float delta = GetDeltaTime();
+        if (_shapeCooldownRemaining > 0f)
+            _shapeCooldownRemaining = Math.Max(0f, _shapeCooldownRemaining - delta);
+
+        if (_mode == SecondaryMode.ViperGetsShapeshifter && _activeRole != null)
+        {
+            object player = RuntimeAccess.GetLocalPlayer();
+            bool shaped = IsShapeshifted(player);
+
+            if (shaped)
+            {
+                if (_shapeDurationRemaining <= 0f)
+                    _shapeDurationRemaining = GetRoleFloat("ShapeshifterDuration", 15f);
+
+                _shapeDurationRemaining = Math.Max(0f, _shapeDurationRemaining - delta);
+                if (_shapeDurationRemaining <= 0f)
+                {
+                    InvokeBest(player, "CmdCheckRevertShapeshift", true);
+                    _shapeCooldownRemaining = GetRoleFloat("ShapeshifterCooldown", 30f);
+                    shaped = false;
+                }
+            }
+
+            UpdateMetamorphButton(_activeRole, shaped);
+        }
+        else if (_mode == SecondaryMode.ShapeshifterGetsViper && _activeRole != null)
+        {
+            if (_viperCopyCooldownRemaining > 0f)
+                _viperCopyCooldownRemaining = Math.Max(0f, _viperCopyCooldownRemaining - delta);
+
+            float nativeKillTimer = ReadFloat(RuntimeAccess.GetLocalPlayer(), "killTimer", -1f);
+            if (nativeKillTimer >= 0f)
+                _viperCopyCooldownRemaining = Math.Max(_viperCopyCooldownRemaining, nativeKillTimer);
+
+            UpdateViperButton(_activeRole);
+        }
+
+        if (_pendingViperKillTargetId != null && RealtimeSeconds() > _pendingViperKillExpiresAt)
+            _pendingViperKillTargetId = null;
+    }
+
+    private static void UpdateMetamorphButton(object role, bool shaped)
+    {
+        object button = GetSecondaryButton(role);
+        if (button == null)
+            return;
+
+        object settings = _metamorphSettings;
+        float cooldownMax = Math.Max(1f, GetRoleFloat("ShapeshifterCooldown", 30f));
+        float durationMax = Math.Max(1f, GetRoleFloat("ShapeshifterDuration", 15f));
+
+        if (shaped != _shapeVisualActive)
+        {
+            if (shaped)
+                InvokeBest(button, "SetSecondImage", settings);
+            else
+                InvokeBest(button, "SetFromSettings", settings);
+
+            _shapeVisualActive = shaped;
+        }
+
+        if (shaped)
+            InvokeBest(button, "SetFillUp", _shapeDurationRemaining, durationMax);
+        else
+            InvokeBest(button, "SetCoolDown", _shapeCooldownRemaining, cooldownMax);
+    }
+
+    private static void UpdateViperButton(object role)
+    {
+        object button = GetSecondaryButton(role);
+        if (button == null)
+            return;
+
+        float maxCooldown = Math.Max(1f, GetGameFloat("KillCooldown", 30f));
+        InvokeBest(button, "SetCoolDown", _viperCopyCooldownRemaining, maxCooldown);
+    }
+
+    private static void SetButtonFromSettings(object role, object settings)
+    {
+        object button = GetSecondaryButton(role);
+        if (button != null)
+        {
+            InvokeBest(button, "SetFromSettings", settings);
+            InvokeBest(button, "SetEnabled");
+        }
+    }
+
+    private static object GetSecondaryButton(object role)
+    {
+        object button = RuntimeAccess.ReadMember(role, "secondaryButtonManager");
+        if (button != null)
+            return button;
+
+        object hud = RuntimeAccess.ReadStaticMember(RuntimeAccess.FindType("HudManager"), "Instance");
+        return RuntimeAccess.ReadMember(hud, "SecondaryAbilityButton");
+    }
+
+    private static bool IsShapeshifted(object player)
+        => string.Equals(RuntimeAccess.ReadMember(player, "CurrentOutfitType")?.ToString(),
+            "Shapeshifted", StringComparison.OrdinalIgnoreCase);
+
+    private static float GetRoleFloat(string optionName, float fallback)
+        => GetFloatOption(optionName, true, fallback);
+
+    private static float GetGameFloat(string optionName, float fallback)
+        => GetFloatOption(optionName, false, fallback);
+
+    private static float GetFloatOption(string optionName, bool roleOption, float fallback)
+    {
+        try
+        {
+            Type optionType = RuntimeAccess.FindType("FloatOptionNames");
+            if (optionType == null)
+                return fallback;
+
+            object option = Enum.Parse(optionType, optionName, true);
+            object source;
+
+            if (roleOption)
+            {
+                object game = RuntimeAccess.ReadStaticMember(RuntimeAccess.FindType("GameManager"), "Instance");
+                source = RuntimeAccess.ReadMember(game, "LogicOptions");
+            }
+            else
+            {
+                object manager = RuntimeAccess.ReadStaticMember(
+                    RuntimeAccess.FindType("GameOptionsManager"), "Instance");
+                source = RuntimeAccess.ReadMember(manager, "CurrentGameOptions");
+            }
+
+            string methodName = roleOption ? "GetRoleFloat" : "GetFloat";
+            object value = InvokeBest(source, methodName, option);
+            return value == null || value == InvokeFailure.Value ? fallback : Convert.ToSingle(value);
+        }
+        catch
+        {
+            return fallback;
         }
     }
 
     private static object InstantiateUnityObject(object original)
     {
+        if (original == null)
+            return null;
+
         try
         {
             Type unityObject = RuntimeAccess.FindType("UnityEngine.Object");
@@ -177,18 +713,9 @@ internal static class MetaViboraRuntime
         }
         catch (Exception ex)
         {
-            _log.LogError($"Unity Instantiate failed: {ex}");
+            _log.LogError($"Unity Object.Instantiate failed: {ex}");
             return null;
         }
-    }
-
-    private static void DestroyMetamorphRole()
-    {
-        if (_metamorphRole != null)
-            DestroyUnityObject(_metamorphRole);
-
-        _metamorphRole = null;
-        _viperOwner = null;
     }
 
     private static void DestroyUnityObject(object value)
@@ -204,16 +731,139 @@ internal static class MetaViboraRuntime
                 .FirstOrDefault(m =>
                 {
                     ParameterInfo[] p = m.GetParameters();
-                    return p.Length == 1 &&
-                           p[0].ParameterType.IsAssignableFrom(value.GetType());
+                    return p.Length == 1 && p[0].ParameterType.IsAssignableFrom(value.GetType());
                 });
 
             destroy?.Invoke(null, new[] { value });
         }
         catch (Exception ex)
         {
-            _log.LogWarning($"Could not destroy the temporary ShapeshifterRole helper: {ex.Message}");
+            _log.LogWarning($"Could not destroy a copied ability settings object: {ex.Message}");
         }
+    }
+
+    private static bool WriteMember(object instance, string name, object value)
+    {
+        if (instance == null || string.IsNullOrEmpty(name))
+            return false;
+
+        for (Type type = instance.GetType(); type != null; type = type.BaseType)
+        {
+            try
+            {
+                FieldInfo field = type.GetField(name, AnyInstance | BindingFlags.DeclaredOnly);
+                if (field != null)
+                {
+                    field.SetValue(instance, value);
+                    return true;
+                }
+
+                PropertyInfo property = type.GetProperty(name, AnyInstance | BindingFlags.DeclaredOnly);
+                if (property?.CanWrite == true)
+                {
+                    property.SetValue(instance, value);
+                    return true;
+                }
+            }
+            catch
+            {
+                // Try the next declaration in the inheritance chain.
+            }
+        }
+
+        return false;
+    }
+
+    private enum InvokeFailure
+    {
+        Value
+    }
+
+    private static object InvokeBest(object instance, string methodName, params object[] args)
+    {
+        if (instance == null)
+            return InvokeFailure.Value;
+
+        for (Type type = instance.GetType(); type != null; type = type.BaseType)
+        {
+            foreach (MethodInfo method in type.GetMethods(AnyInstance | BindingFlags.DeclaredOnly))
+            {
+                if (method.Name != methodName)
+                    continue;
+
+                ParameterInfo[] parameters = method.GetParameters();
+                if (parameters.Length != (args?.Length ?? 0))
+                    continue;
+
+                bool compatible = true;
+                for (int i = 0; i < parameters.Length; i++)
+                {
+                    if (args[i] == null)
+                    {
+                        if (parameters[i].ParameterType.IsValueType)
+                            compatible = false;
+                    }
+                    else if (!parameters[i].ParameterType.IsInstanceOfType(args[i]) &&
+                             !(parameters[i].ParameterType.IsEnum && args[i].GetType().IsEnum))
+                    {
+                        compatible = false;
+                    }
+                }
+
+                if (!compatible)
+                    continue;
+
+                try
+                {
+                    return method.Invoke(instance, args);
+                }
+                catch (Exception ex)
+                {
+                    _log?.LogWarning($"Invocation {type.Name}.{methodName} failed: {ex.GetBaseException().Message}");
+                    return InvokeFailure.Value;
+                }
+            }
+        }
+
+        return InvokeFailure.Value;
+    }
+
+    private static bool ReadBool(object instance, string name)
+    {
+        object value = RuntimeAccess.ReadMember(instance, name);
+        try { return value != null && Convert.ToBoolean(value); }
+        catch { return false; }
+    }
+
+    private static float ReadFloat(object instance, string name, float fallback)
+    {
+        object value = RuntimeAccess.ReadMember(instance, name);
+        try { return value == null ? fallback : Convert.ToSingle(value); }
+        catch { return fallback; }
+    }
+
+    private static float GetDeltaTime()
+    {
+        object value = RuntimeAccess.ReadStaticMember(RuntimeAccess.FindType("Time"), "deltaTime");
+        try
+        {
+            float delta = Convert.ToSingle(value);
+            return delta > 0f && delta < 1f ? delta : 0.02f;
+        }
+        catch
+        {
+            return 0.02f;
+        }
+    }
+
+    private static float RealtimeSeconds()
+        => Environment.TickCount64 / 1000f;
+
+    private static void ViperNiceNamePostfix(object __instance, ref string __result)
+    {
+        if (RuntimeAccess.IsFreePlay() &&
+            RuntimeAccess.IsLocalPlayer(RuntimeAccess.ReadMember(__instance, "Player")))
+            __result = "MetaVíbora";
     }
 
     private static void WarnSetup(string message)
@@ -222,29 +872,41 @@ internal static class MetaViboraRuntime
             return;
 
         _setupWarningLogged = true;
-        _log.LogWarning($"Metamorfar button setup was skipped: {message}");
+        _log.LogWarning($"MetaVibora secondary ability setup was skipped: {message}");
     }
 
-    private static void ViperNiceNamePostfix(object __instance, ref string __result)
+    private static void ResetRoleState()
     {
-        try
-        {
-            if (__instance != null &&
-                RuntimeAccess.IsFreePlay() &&
-                RuntimeAccess.IsLocalPlayer(RuntimeAccess.ReadMember(__instance, "Player")))
-            {
-                __result = "MetaVíbora";
-            }
-        }
-        catch (Exception ex)
-        {
-            _log.LogWarning($"Could not update the local Viper role name: {ex.Message}");
-        }
+        _shapeCooldownRemaining = 0f;
+        _shapeDurationRemaining = 0f;
+        _viperCopyCooldownRemaining = 0f;
+        _shapeVisualActive = false;
+        _pendingViperKillTargetId = null;
     }
 
     public static void Unload()
     {
-        DestroyMetamorphRole();
+        if (_activeRole != null)
+        {
+            WriteMember(_activeRole, "SecondaryAbility", null);
+            MethodInfo initializeSecondary = RuntimeAccess.FindRoleMethod(
+                _activeRole.GetType(), "InitializeSecondaryAbilityButton", 0);
+            initializeSecondary?.Invoke(_activeRole, null);
+        }
+
+        DestroyUnityObject(_metamorphSettings);
+        DestroyUnityObject(_viperSettings);
+
+        _activeRole = null;
+        _shapeshifterPrefab = null;
+        _viperPrefab = null;
+        _metamorphSettings = null;
+        _viperSettings = null;
+        _viperDeadBodyPrefab = null;
+        _pendingViperKillTargetId = null;
+        _mode = SecondaryMode.None;
+        _allowMetaShiftCheck = false;
+        ResetRoleState();
         _setupWarningLogged = false;
     }
 }
