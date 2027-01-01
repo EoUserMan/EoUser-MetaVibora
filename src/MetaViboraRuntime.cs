@@ -1,6 +1,7 @@
 using System.Reflection;
 using System.IO;
 using BepInEx.Logging;
+using HarmonyLib;
 
 namespace EoUser.MetaVibora;
 
@@ -11,42 +12,124 @@ internal static class MetaViboraRuntime
     private const BindingFlags AnyStatic =
         BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
 
+    private enum ActiveRoleKind { None, Viper, Shapeshifter }
+
     private static ManualLogSource _log;
     private static object _activeRole;
-    private static object _originalAbility;
+    private static ActiveRoleKind _activeRoleKind;
     private static object _originalSecondaryAbility;
-    private static object _viperSettings;
-    private static object _metamorphSettings;
-    private static object _viperTexture;
-    private static object _metamorphTexture;
-    private static object _viperSprite;
-    private static object _metamorphSprite;
+    private static object _secondarySettings;
+    private static object _secondarySprite;
+    private static object _secondaryTexture;
 
-    public static void Install(HarmonyLib.Harmony harmony, ManualLogSource log)
+    // The Shapeshifter role definition is borrowed only as the game's existing
+    // ability engine. No new RoleBehaviour component is created or assigned.
+    private static object _borrowedShapeshifterRole;
+    private static object _borrowedShapeshifterOriginalPlayer;
+    private static object _viperRoleDefinition;
+
+    private static int? _expectedViperVictimId;
+    private static int _expectedViperKillTicks;
+
+    public static void Install(Harmony harmony, ManualLogSource log)
     {
         _log = log;
 
-        Type viperType = RuntimeAccess.FindType("ViperRole");
-        MethodInfo initialize = RuntimeAccess.FindRoleMethod(viperType, "Initialize", 1);
+        PatchInitialization(harmony, "ViperRole");
+        PatchInitialization(harmony, "ShapeshifterRole");
+        PatchSecondaryButtonClick(harmony);
+        PatchBorrowedShapeshifterTick(harmony);
+        PatchShapeshifterKillAnimation(harmony);
 
+        _log.LogInfo("MetaVibora: native secondary-button bridge installed for FreePlay.");
+    }
+
+    private static void PatchInitialization(Harmony harmony, string roleName)
+    {
+        Type roleType = RuntimeAccess.FindType(roleName);
+        MethodInfo initialize = RuntimeAccess.FindRoleMethod(roleType, "Initialize", 1);
         if (initialize == null)
         {
-            _log.LogError("MetaVibora: ViperRole.Initialize was not found.");
+            _log.LogError($"MetaVibora: {roleName}.Initialize was not found.");
             return;
         }
 
         MethodInfo postfix = typeof(MetaViboraRuntime).GetMethod(
-            nameof(ViperInitializePostfix), AnyStatic);
+            nameof(RoleInitializePostfix), AnyStatic);
 
-        harmony.Patch(initialize, postfix: new HarmonyLib.HarmonyMethod(postfix));
-        _log.LogInfo("MetaVibora: Viper initialization hook installed. Stage 1 only adds the Metamorph button.");
+        harmony.Patch(initialize, postfix: new HarmonyMethod(postfix));
+        _log.LogInfo($"MetaVibora: initialization hook installed for {roleName}.");
     }
 
-    private static void ViperInitializePostfix(object __instance, object[] __args)
+    private static void PatchSecondaryButtonClick(Harmony harmony)
+    {
+        Type buttonType = RuntimeAccess.FindType("SecondaryAbilityButton");
+        MethodInfo click = RuntimeAccess.FindRoleMethod(buttonType, "DoClick", 0);
+        if (click == null)
+        {
+            _log.LogError("MetaVibora: SecondaryAbilityButton.DoClick was not found.");
+            return;
+        }
+
+        MethodInfo prefix = typeof(MetaViboraRuntime).GetMethod(
+            nameof(SecondaryButtonDoClickPrefix), AnyStatic);
+
+        harmony.Patch(click, prefix: new HarmonyMethod(prefix));
+    }
+
+    private static void PatchBorrowedShapeshifterTick(Harmony harmony)
+    {
+        Type hudType = RuntimeAccess.FindType("HudManager");
+        MethodInfo tick = RuntimeAccess.FindRoleMethod(hudType, "FixedUpdate", 0);
+        if (tick == null)
+            tick = RuntimeAccess.FindRoleMethod(hudType, "Update", 0);
+
+        if (tick == null)
+        {
+            _log.LogWarning("MetaVibora: no HUD update method was found; the borrowed Metamorph timer may not advance.");
+            return;
+        }
+
+        MethodInfo postfix = typeof(MetaViboraRuntime).GetMethod(
+            nameof(HudTickPostfix), AnyStatic);
+
+        harmony.Patch(tick, postfix: new HarmonyMethod(postfix));
+    }
+
+    private static void PatchShapeshifterKillAnimation(Harmony harmony)
+    {
+        Type shapeshifterType = RuntimeAccess.FindType("ShapeshifterRole");
+        MethodInfo killSetup = RuntimeAccess.FindRoleMethod(
+            shapeshifterType, "KillAnimSpecialSetup", 3);
+
+        if (killSetup == null)
+        {
+            _log.LogWarning("MetaVibora: Shapeshifter kill-animation hook was not found; Viper dissolve cannot be bridged.");
+            return;
+        }
+
+        MethodInfo prefix = typeof(MetaViboraRuntime).GetMethod(
+            nameof(ShapeshifterKillAnimPrefix), AnyStatic);
+
+        harmony.Patch(killSetup, prefix: new HarmonyMethod(prefix));
+    }
+
+    private static void RoleInitializePostfix(object __instance, object[] __args)
     {
         try
         {
-            if (!RuntimeAccess.IsFreePlay())
+            if (!RuntimeAccess.IsFreePlay() || __instance == null)
+                return;
+
+            string roleName = __instance.GetType().Name;
+            ActiveRoleKind kind = roleName switch
+            {
+                "ViperRole" => ActiveRoleKind.Viper,
+                "ShapeshifterRole" => ActiveRoleKind.Shapeshifter,
+                _ => ActiveRoleKind.None
+            };
+
+            if (kind == ActiveRoleKind.None)
                 return;
 
             object player = __args?.FirstOrDefault(RuntimeAccess.IsLocalPlayer)
@@ -55,123 +138,103 @@ internal static class MetaViboraRuntime
             if (!RuntimeAccess.IsLocalPlayer(player))
                 return;
 
-            ConfigureViperButtons(__instance);
+            ConfigureRole(__instance, kind);
         }
         catch (Exception ex)
         {
-            _log.LogError($"MetaVibora: Viper button setup failed: {ex}");
+            _log.LogError($"MetaVibora: role button setup failed: {ex}");
         }
     }
 
-    private static void ConfigureViperButtons(object role)
+    private static void ConfigureRole(object role, ActiveRoleKind kind)
     {
         if (role == null)
             return;
 
-        if (SameObject(_activeRole, role))
+        if (SameObject(_activeRole, role) && _activeRoleKind == kind)
         {
-            RefreshButtons(role);
+            RefreshSecondaryButton(role);
             return;
         }
 
         RestoreActiveRole();
 
         _activeRole = role;
-        _originalAbility = RuntimeAccess.ReadMember(role, "Ability");
+        _activeRoleKind = kind;
         _originalSecondaryAbility = RuntimeAccess.ReadMember(role, "SecondaryAbility");
 
-        Type roleTypes = RuntimeAccess.FindType("RoleTypes");
-        Type shapeshifterType = RuntimeAccess.FindType("ShapeshifterRole");
-        if (roleTypes == null || shapeshifterType == null)
+        string oppositeRoleName = kind == ActiveRoleKind.Viper
+            ? "ShapeshifterRole"
+            : "ViperRole";
+        string oppositeEnumName = kind == ActiveRoleKind.Viper
+            ? "Shapeshifter"
+            : "Viper";
+
+        object roleDefinition = FindRoleDefinition(oppositeRoleName, oppositeEnumName);
+        object originalSettings = RuntimeAccess.ReadMember(roleDefinition, "Ability");
+
+        if (originalSettings == null)
         {
-            _log.LogWarning("MetaVibora: game role types were not available; no custom button was added.");
+            _log.LogWarning($"MetaVibora: original {oppositeEnumName} ability settings were not found.");
+            RestoreActiveRole();
             return;
         }
 
-        object shapeshifterId;
-        try
+        _secondarySettings = InstantiateUnityObject(originalSettings);
+        if (_secondarySettings == null)
         {
-            shapeshifterId = Enum.Parse(roleTypes, "Shapeshifter", true);
-        }
-        catch (Exception ex)
-        {
-            _log.LogWarning($"MetaVibora: could not resolve Shapeshifter role ID: {ex.Message}");
+            _log.LogWarning($"MetaVibora: could not copy {oppositeEnumName} ability settings.");
+            RestoreActiveRole();
             return;
         }
 
-        object shapeshifterPrefab = RuntimeAccess.FindRoleInstance(
-            "ShapeshifterRole", shapeshifterId);
-        object shapeshifterSettings = RuntimeAccess.ReadMember(
-            shapeshifterPrefab, "Ability");
+        string iconResource = kind == ActiveRoleKind.Viper
+            ? "Assets.MetamorphIcon.png.b64"
+            : "Assets.ViperIcon.png.b64";
 
-        if (shapeshifterSettings == null)
+        _secondarySprite = LoadSpriteResource(iconResource, out _secondaryTexture);
+        if (_secondarySprite != null)
         {
-            _log.LogWarning("MetaVibora: original Metamorph ability settings were not found.");
-            return;
+            WriteMember(_secondarySettings, "Image", _secondarySprite);
+            WriteMember(_secondarySettings, "SecondImage", _secondarySprite);
         }
 
-        _metamorphSettings = InstantiateUnityObject(shapeshifterSettings);
-        if (_metamorphSettings == null)
+        if (!WriteMember(role, "SecondaryAbility", _secondarySettings))
         {
-            _log.LogWarning("MetaVibora: could not copy the original Metamorph button settings.");
-            return;
-        }
-
-        _metamorphSprite = LoadSpriteResource(
-            "Assets.MetamorphIcon.png.b64", out _metamorphTexture);
-
-        if (_metamorphSprite != null)
-        {
-            WriteMember(_metamorphSettings, "Image", _metamorphSprite);
-            WriteMember(_metamorphSettings, "SecondImage", _metamorphSprite);
-        }
-        else
-        {
-            _log.LogWarning("MetaVibora: custom Metamorph image could not be loaded; the game's original icon will be used.");
-        }
-
-        // Preserve the Viper's own ability settings and only replace its display icon.
-        object originalViperSettings = _originalAbility;
-        if (originalViperSettings != null)
-        {
-            _viperSettings = InstantiateUnityObject(originalViperSettings);
-            _viperSprite = LoadSpriteResource(
-                "Assets.ViperIcon.png.b64", out _viperTexture);
-
-            if (_viperSettings != null && _viperSprite != null)
-            {
-                WriteMember(_viperSettings, "Image", _viperSprite);
-                WriteMember(_viperSettings, "SecondImage", _viperSprite);
-                WriteMember(role, "Ability", _viperSettings);
-            }
-            else
-            {
-                _log.LogWarning("MetaVibora: Viper icon was not replaced; the original Viper button settings remain in use.");
-            }
-        }
-
-        if (!WriteMember(role, "SecondaryAbility", _metamorphSettings))
-        {
-            _log.LogWarning("MetaVibora: could not assign the Metamorph settings to RoleBehaviour.SecondaryAbility.");
+            _log.LogWarning("MetaVibora: could not assign the secondary ability settings.");
             RestoreActiveRole();
             return;
         }
 
         InitializeOrRefreshButton(
             role,
-            "buttonManager",
-            "AbilityButton",
-            "InitializeAbilityButton",
-            RuntimeAccess.ReadMember(role, "Ability") ?? _originalAbility);
-
-        InitializeOrRefreshButton(
-            role,
             "secondaryButtonManager",
             "SecondaryAbilityButton",
             "InitializeSecondaryAbilityButton",
-            _metamorphSettings);
+            _secondarySettings);
 
-        _log.LogInfo("MetaVibora: local Viper kept its original ability and received a second native button with the supplied Metamorph icon. The new button action is intentionally not implemented yet.");
+        _log.LogInfo(kind == ActiveRoleKind.Viper
+            ? "MetaVibora: Viper received a native secondary button configured with the original Metamorph settings."
+            : "MetaVibora: Shapeshifter received a native secondary button configured with the original Viper settings.");
+    }
+
+    private static object FindRoleDefinition(string roleTypeName, string enumName)
+    {
+        Type roleTypes = RuntimeAccess.FindType("RoleTypes");
+        Type wantedType = RuntimeAccess.FindType(roleTypeName);
+        if (roleTypes == null || wantedType == null)
+            return null;
+
+        try
+        {
+            object roleId = Enum.Parse(roleTypes, enumName, true);
+            return RuntimeAccess.FindRoleInstance(roleTypeName, roleId);
+        }
+        catch (Exception ex)
+        {
+            _log.LogWarning($"MetaVibora: could not find {roleTypeName}: {ex.GetBaseException().Message}");
+            return null;
+        }
     }
 
     private static void InitializeOrRefreshButton(
@@ -203,20 +266,217 @@ internal static class MetaViboraRuntime
         InvokeBest(button, "SetEnabled");
     }
 
-    private static void RefreshButtons(object role)
+    private static void RefreshSecondaryButton(object role)
     {
-        if (role == null)
+        InitializeOrRefreshButton(
+            role,
+            "secondaryButtonManager",
+            "SecondaryAbilityButton",
+            "InitializeSecondaryAbilityButton",
+            _secondarySettings);
+    }
+
+    private static bool SecondaryButtonDoClickPrefix(object __instance)
+    {
+        if (_activeRole == null || !RuntimeAccess.IsFreePlay() ||
+            !IsOurSecondaryButton(__instance))
+            return true;
+
+        try
+        {
+            if (_activeRoleKind == ActiveRoleKind.Viper)
+            {
+                UseOriginalMetamorphAbility();
+                return false;
+            }
+
+            if (_activeRoleKind == ActiveRoleKind.Shapeshifter)
+            {
+                UseOriginalViperKill();
+                return false;
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.LogError($"MetaVibora: secondary ability failed: {ex}");
+            return false;
+        }
+
+        return true;
+    }
+
+    private static bool IsOurSecondaryButton(object button)
+    {
+        object roleButton = RuntimeAccess.ReadMember(_activeRole, "secondaryButtonManager");
+        if (SameObject(button, roleButton))
+            return true;
+
+        object hud = RuntimeAccess.ReadStaticMember(
+            RuntimeAccess.FindType("HudManager"), "Instance");
+        object hudButton = RuntimeAccess.ReadMember(hud, "SecondaryAbilityButton");
+        return SameObject(button, hudButton);
+    }
+
+    private static void UseOriginalMetamorphAbility()
+    {
+        object player = RuntimeAccess.GetLocalPlayer();
+        object role = FindRoleDefinition("ShapeshifterRole", "Shapeshifter");
+
+        if (player == null || role == null)
+        {
+            _log.LogWarning("MetaVibora: Metamorph ability engine or local player was unavailable.");
+            return;
+        }
+
+        if (!SameObject(_borrowedShapeshifterRole, role))
+        {
+            RestoreBorrowedShapeshifter();
+            _borrowedShapeshifterRole = role;
+            _borrowedShapeshifterOriginalPlayer = RuntimeAccess.ReadMember(role, "Player");
+        }
+
+        if (!WriteMember(role, "Player", player))
+        {
+            _log.LogError("MetaVibora: could not bind the original Metamorph ability to the local player.");
+            return;
+        }
+
+        MethodInfo useAbility = RuntimeAccess.FindRoleMethod(
+            role.GetType(), "UseAbility", 0);
+
+        if (useAbility == null)
+        {
+            _log.LogError("MetaVibora: ShapeshifterRole.UseAbility was not found.");
+            return;
+        }
+
+        try
+        {
+            useAbility.Invoke(role, null);
+            _log.LogInfo("MetaVibora: forwarded the secondary click to the original ShapeshifterRole.UseAbility.");
+        }
+        catch (Exception ex)
+        {
+            _log.LogError($"MetaVibora: original Metamorph ability invocation failed: {ex.GetBaseException()}");
+        }
+    }
+
+    private static void UseOriginalViperKill()
+    {
+        object target = InvokeBest(_activeRole, "FindClosestTarget");
+        if (ReferenceEquals(target, InvokeFailure.Value) || target == null)
+        {
+            _log.LogInfo("MetaVibora: Viper secondary click ignored because there is no valid nearby target.");
+            return;
+        }
+
+        object targetIdValue = RuntimeAccess.ReadMember(target, "PlayerId");
+        if (targetIdValue == null)
+        {
+            _log.LogWarning("MetaVibora: could not read the selected kill target ID.");
+            return;
+        }
+
+        int targetId = Convert.ToInt32(targetIdValue);
+        object hud = RuntimeAccess.ReadStaticMember(
+            RuntimeAccess.FindType("HudManager"), "Instance");
+        object killButton = RuntimeAccess.ReadMember(hud, "KillButton");
+
+        if (killButton == null)
+        {
+            _log.LogError("MetaVibora: HudManager.KillButton was not found.");
+            return;
+        }
+
+        _expectedViperVictimId = targetId;
+        _expectedViperKillTicks = 250;
+
+        object result = InvokeBest(killButton, "DoClick");
+        if (ReferenceEquals(result, InvokeFailure.Value))
+        {
+            _expectedViperVictimId = null;
+            _expectedViperKillTicks = 0;
+            _log.LogWarning("MetaVibora: native KillButton.DoClick could not be invoked.");
+            return;
+        }
+
+        _log.LogInfo($"MetaVibora: requested a native kill on target {targetId}; Viper animation setup is armed for that victim.");
+    }
+
+    private static void ShapeshifterKillAnimPrefix(object[] __args)
+    {
+        if (_activeRoleKind != ActiveRoleKind.Shapeshifter ||
+            !_expectedViperVictimId.HasValue ||
+            __args == null || __args.Length < 3)
             return;
 
-        InitializeOrRefreshButton(
-            role, "buttonManager", "AbilityButton",
-            "InitializeAbilityButton",
-            RuntimeAccess.ReadMember(role, "Ability"));
+        object body = __args[0];
+        object killer = __args[1];
+        object victim = __args[2];
+        object victimIdValue = RuntimeAccess.ReadMember(victim, "PlayerId");
 
-        InitializeOrRefreshButton(
-            role, "secondaryButtonManager", "SecondaryAbilityButton",
-            "InitializeSecondaryAbilityButton",
-            _metamorphSettings);
+        if (victimIdValue == null ||
+            Convert.ToInt32(victimIdValue) != _expectedViperVictimId.Value)
+            return;
+
+        try
+        {
+            object viperRole = FindRoleDefinition("ViperRole", "Viper");
+            MethodInfo setup = RuntimeAccess.FindRoleMethod(
+                viperRole?.GetType(), "KillAnimSpecialSetup", 3);
+
+            if (setup == null || viperRole == null)
+            {
+                _log.LogWarning("MetaVibora: original ViperRole.KillAnimSpecialSetup was unavailable.");
+                return;
+            }
+
+            object player = RuntimeAccess.GetLocalPlayer();
+            object previousPlayer = RuntimeAccess.ReadMember(viperRole, "Player");
+            WriteMember(viperRole, "Player", player);
+
+            setup.Invoke(viperRole, new[] { body, killer, victim });
+
+            WriteMember(viperRole, "Player", previousPlayer);
+            _log.LogInfo("MetaVibora: forwarded the kill-animation setup to the original ViperRole method.");
+        }
+        catch (Exception ex)
+        {
+            _log.LogError($"MetaVibora: Viper special kill setup failed: {ex.GetBaseException()}");
+        }
+        finally
+        {
+            _expectedViperVictimId = null;
+            _expectedViperKillTicks = 0;
+        }
+    }
+
+    private static void HudTickPostfix()
+    {
+        if (_expectedViperKillTicks > 0)
+        {
+            _expectedViperKillTicks--;
+            if (_expectedViperKillTicks == 0)
+                _expectedViperVictimId = null;
+        }
+
+        if (_activeRoleKind != ActiveRoleKind.Viper ||
+            _borrowedShapeshifterRole == null ||
+            !RuntimeAccess.IsFreePlay())
+            return;
+
+        try
+        {
+            object player = RuntimeAccess.GetLocalPlayer();
+            if (player != null)
+                WriteMember(_borrowedShapeshifterRole, "Player", player);
+
+            InvokeBest(_borrowedShapeshifterRole, "FixedUpdate");
+        }
+        catch (Exception ex)
+        {
+            _log.LogWarning($"MetaVibora: borrowed Metamorph update failed: {ex.GetBaseException().Message}");
+        }
     }
 
     private static object LoadSpriteResource(string resourceSuffix, out object texture)
@@ -291,17 +551,11 @@ internal static class MetaViboraRuntime
                 if (parameters[i].HasDefaultValue &&
                     parameters[i].DefaultValue != DBNull.Value &&
                     parameters[i].DefaultValue != Type.Missing)
-                {
                     args[i] = parameters[i].DefaultValue;
-                }
                 else if (parameters[i].ParameterType.IsValueType)
-                {
                     args[i] = Activator.CreateInstance(parameters[i].ParameterType);
-                }
                 else
-                {
                     args[i] = null;
-                }
             }
 
             return create.Invoke(null, args);
@@ -354,7 +608,7 @@ internal static class MetaViboraRuntime
                     }
                     catch
                     {
-                        // Another ImageConversion.LoadImage wrapper may be available.
+                        // Try another ImageConversion.LoadImage wrapper.
                     }
                 }
             }
@@ -371,16 +625,12 @@ internal static class MetaViboraRuntime
         try
         {
             Type unityObject = RuntimeAccess.FindType("UnityEngine.Object");
-            if (unityObject == null)
-                return null;
-
-            MethodInfo instantiate = unityObject.GetMethods(AnyStatic)
+            MethodInfo instantiate = unityObject?.GetMethods(AnyStatic)
                 .Where(m => m.Name == "Instantiate" && !m.IsGenericMethod)
                 .FirstOrDefault(m =>
                 {
                     ParameterInfo[] p = m.GetParameters();
-                    return p.Length == 1 &&
-                        p[0].ParameterType.IsInstanceOfType(original);
+                    return p.Length == 1 && p[0].ParameterType.IsInstanceOfType(original);
                 });
 
             return instantiate?.Invoke(null, new[] { original });
@@ -392,37 +642,44 @@ internal static class MetaViboraRuntime
         }
     }
 
+    private static void RestoreBorrowedShapeshifter()
+    {
+        if (_borrowedShapeshifterRole != null)
+            WriteMember(_borrowedShapeshifterRole, "Player", _borrowedShapeshifterOriginalPlayer);
+
+        _borrowedShapeshifterRole = null;
+        _borrowedShapeshifterOriginalPlayer = null;
+    }
+
     private static void RestoreActiveRole()
     {
-        if (_activeRole == null)
-            return;
+        RestoreBorrowedShapeshifter();
+        _expectedViperVictimId = null;
+        _expectedViperKillTicks = 0;
 
-        WriteMember(_activeRole, "Ability", _originalAbility);
-        WriteMember(_activeRole, "SecondaryAbility", _originalSecondaryAbility);
+        if (_activeRole != null)
+        {
+            WriteMember(_activeRole, "SecondaryAbility", _originalSecondaryAbility);
 
-        InitializeOrRefreshButton(
-            _activeRole, "buttonManager", "AbilityButton",
-            "InitializeAbilityButton", _originalAbility);
-
-        InitializeOrRefreshButton(
-            _activeRole, "secondaryButtonManager", "SecondaryAbilityButton",
-            "InitializeSecondaryAbilityButton", _originalSecondaryAbility);
+            InitializeOrRefreshButton(
+                _activeRole,
+                "secondaryButtonManager",
+                "SecondaryAbilityButton",
+                "InitializeSecondaryAbilityButton",
+                _originalSecondaryAbility);
+        }
 
         _activeRole = null;
-        _originalAbility = null;
+        _activeRoleKind = ActiveRoleKind.None;
         _originalSecondaryAbility = null;
-        DestroyUnityObject(_viperSettings);
-        DestroyUnityObject(_metamorphSettings);
-        DestroyUnityObject(_viperSprite);
-        DestroyUnityObject(_metamorphSprite);
-        DestroyUnityObject(_viperTexture);
-        DestroyUnityObject(_metamorphTexture);
-        _viperSettings = null;
-        _metamorphSettings = null;
-        _viperSprite = null;
-        _metamorphSprite = null;
-        _viperTexture = null;
-        _metamorphTexture = null;
+
+        DestroyUnityObject(_secondarySettings);
+        DestroyUnityObject(_secondarySprite);
+        DestroyUnityObject(_secondaryTexture);
+
+        _secondarySettings = null;
+        _secondarySprite = null;
+        _secondaryTexture = null;
     }
 
     private static bool SameObject(object left, object right)
@@ -468,10 +725,7 @@ internal static class MetaViboraRuntime
         return false;
     }
 
-    private enum InvokeFailure
-    {
-        Value
-    }
+    private enum InvokeFailure { Value }
 
     private static object InvokeBest(object instance, string methodName, params object[] args)
     {
@@ -546,7 +800,6 @@ internal static class MetaViboraRuntime
     public static void Unload()
     {
         RestoreActiveRole();
-
-        _log?.LogInfo("MetaVibora: stage 1 button setup unloaded.");
+        _log?.LogInfo("MetaVibora: native secondary-button bridge unloaded.");
     }
 }
