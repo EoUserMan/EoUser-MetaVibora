@@ -42,7 +42,7 @@ Target loaders: **EriMods Celular** and **UserMods**, when they run the compatib
 
 - Game version used for the initial investigation: Among Us 2026.12.1.
 - Uses `RoleBehaviour.SecondaryAbility` and `InitializeSecondaryAbilityButton()`.
-- Uses the original Shapeshifter and Viper ability settings as templates.
+- Uses the original Shapeshifter ability settings as the native secondary-button UI template for both roles; the Viper kill remains a native Kill-button action.
 - Hooks `SecondaryAbilityButton.DoClick()` so the second button can be routed independently.
 - The Viper-on-Shapeshifter path uses the native Kill button and forwards the matching kill-animation setup to the original Viper implementation.
 - The Viper-on-Shapeshifter path and the borrowed Shapeshifter ability engine still require in-game validation.
