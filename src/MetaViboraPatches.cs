@@ -8,7 +8,6 @@ internal static class MetaViboraPatches
 {
     private static ManualLogSource _log;
     private static bool _missingViperRoleLogged;
-    private static bool _missingRoleHookLogged;
 
     public static void Install(Harmony harmony, ManualLogSource log)
     {
@@ -18,9 +17,10 @@ internal static class MetaViboraPatches
         Type roleManager = RuntimeAccess.FindType("RoleManager");
         Type shapeshifterRole = RuntimeAccess.FindType("ShapeshifterRole");
 
+        MethodInfo setRole = null;
         if (roleManager != null)
         {
-            MethodInfo setRole = roleManager.GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+            setRole = roleManager.GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
                 .FirstOrDefault(m =>
                 {
                     ParameterInfo[] p = m.GetParameters();
@@ -32,9 +32,10 @@ internal static class MetaViboraPatches
             Patch(harmony, setRole, nameof(RoleManagerSetRolePrefix), "RoleManager.SetRole");
         }
 
+        MethodInfo rpcSetRole = null;
         if (playerControl != null)
         {
-            MethodInfo rpcSetRole = playerControl.GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+            rpcSetRole = playerControl.GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
                 .FirstOrDefault(m =>
                 {
                     ParameterInfo[] p = m.GetParameters();
@@ -54,10 +55,7 @@ internal static class MetaViboraPatches
             Patch(harmony, niceNameGetter, nameof(NiceNamePostfix), "ShapeshifterRole.NiceName");
 
         if (setRole == null && rpcSetRole == null)
-        {
-            _missingRoleHookLogged = true;
             _log.LogWarning("Could not find a supported role-assignment method. Role conversion is disabled for this game build.");
-        }
 
         if (killSetup == null)
             _log.LogWarning("Could not find the inherited kill setup method. Viper dissolve integration is not active.");
@@ -83,12 +81,11 @@ internal static class MetaViboraPatches
             return;
         }
 
-        harmony.Patch(original, prefix: patchName.EndsWith("Postfix", StringComparison.Ordinal)
-            ? null
-            : new HarmonyMethod(patch),
-            postfix: patchName.EndsWith("Postfix", StringComparison.Ordinal)
-            ? new HarmonyMethod(patch)
-            : null);
+        bool isPostfix = patchName.EndsWith("Postfix", StringComparison.Ordinal);
+        harmony.Patch(
+            original,
+            prefix: isPostfix ? null : new HarmonyMethod(patch),
+            postfix: isPostfix ? new HarmonyMethod(patch) : null);
 
         _log.LogInfo($"Patched {label}.");
     }
@@ -167,8 +164,7 @@ internal static class MetaViboraPatches
                 return;
             }
 
-            // Invoke the game's own Viper implementation so it creates/configures
-            // the native ViperDeadBody effect rather than drawing a custom effect.
+            // Reuse the game's native Viper body-dissolve setup.
             viperKillSetup.Invoke(viperRole, __args);
         }
         catch (TargetInvocationException ex)
