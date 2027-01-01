@@ -24,7 +24,7 @@ public sealed class MetaViboraPlugin : BasePlugin
             Log.LogInfo("Mode: FreePlay only; the assigned role is never replaced.");
             Log.LogInfo("Viper gets the original Shapeshifter ability as a native secondary button.");
             Log.LogInfo("Shapeshifter gets the copied Viper kill/dissolve ability as a native secondary button.");
-            Log.LogInfo("No duplicate RoleBehaviour component is created. Runtime behavior still requires an in-game test.")
+            Log.LogInfo("No duplicate RoleBehaviour component is created. Runtime behavior still requires an in-game test.");
         }
         catch (Exception ex)
         {
