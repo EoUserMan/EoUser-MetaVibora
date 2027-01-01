@@ -2,21 +2,30 @@
 
 Android IL2CPP mod for Among Us, built for the BepInEx Fusion / .NET 10 runtime used by Android mod loaders.
 
-## Current stage: second button
+## Version 0.5.0 — secondary ability bridge
 
-In **FreePlay**, when the local player receives the original **Viper** role:
+In **FreePlay**, when the local player receives one of the following roles:
 
-- The original Viper ability and its game behavior are kept.
-- A second native ability button is added using the supplied Metamorph icon.
-- The supplied Viper icon is applied to the original Viper button when the game accepts the custom sprite.
-- The new secondary button is visual only in this stage. Its action is deliberately not connected yet.
-- The player's assigned role is never changed, and no duplicate role component is created.
+- **Viper:** keeps the original Viper ability and receives a second native button configured with the original Shapeshifter ability settings. The second click is forwarded to the original `ShapeshifterRole.UseAbility()` entry point.
+- **Shapeshifter:** keeps the original Shapeshifter ability and receives a second native button configured with the original Viper ability settings. The second click invokes the native Kill button; the matching kill-animation hook forwards its body setup to the original `ViperRole.KillAnimSpecialSetup()` method.
 
-The images are embedded in the DLL, so they do not need to be copied separately beside the plugin.
+No role assignment is changed, and no additional RoleBehaviour component is created. The Shapeshifter role definition is temporarily used as the source of its original ability method and is restored when the mod unloads or the local role changes.
 
-## Next investigation
+The supplied button images are embedded in the DLL.
 
-After confirming that the second button appears correctly, investigate the original Among Us Metamorph ability flow and connect the new button to it without changing the player's Viper role. Do not treat the transformation as implemented in this version.
+## Important test status
+
+**Version 0.5.0 is an experimental connection build and has not yet been verified in-game.** The dump provides method signatures and RVAs, not the native method bodies. In particular, the game may expect additional runtime state on the Shapeshifter role object, and the Viper animation setup depends on the actual body object produced by the game. Do not consider the two abilities confirmed until they are tested in FreePlay.
+
+Suggested test:
+1. As Viper, confirm the original Viper action still works.
+2. Press the second button and check whether the original Metamorph target-selection menu opens.
+3. Complete a transformation and confirm that the game reverts it normally.
+4. As Shapeshifter, confirm the original transformation still works.
+5. Press the second button near a valid target and check whether the native Viper dissolve behavior occurs.
+6. Change roles and unload the plugin to check that the extra button and borrowed player reference are cleaned up.
+
+This build is limited to **FreePlay**. Online behavior is not advertised.
 
 ## Build
 
@@ -27,24 +36,16 @@ GitHub Actions builds the Android managed DLL against BepInEx Fusion and .NET 10
 3. Open the latest run and download `MetaVibora-Android`.
 4. Extract `MetaVibora.dll` and install it through EriMods or UserMods.
 
-## Compatibility and current status
-
 Target loaders: **EriMods Celular** and **UserMods**, when they run the compatible BepInEx Fusion / .NET 10 IL2CPP runtime.
-
-**Version 0.4.0 is a button-setup test build, not yet verified in-game.** A successful build only confirms that it compiles. Test in FreePlay with the Viper role and verify that:
-1. The original Viper ability still appears and works.
-2. A second button appears with the supplied Metamorph icon.
-3. Repeated role changes do not leave an extra button behind or cause lag.
-
-This version does not implement Metamorph transformation and is not advertised as online-compatible.
 
 ## Technical notes
 
 - Game version used for the initial investigation: Among Us 2026.12.1.
 - Uses `RoleBehaviour.SecondaryAbility` and `InitializeSecondaryAbilityButton()`.
-- Uses the original Shapeshifter ability settings as a template, but replaces only the button images.
-- User-supplied button images are embedded as Base64 PNG resources.
-- Reflection is used so the project does not need generated Among Us interop references at compile time.
+- Uses the original Shapeshifter and Viper ability settings as templates.
+- Hooks `SecondaryAbilityButton.DoClick()` so the second button can be routed independently.
+- The Viper-on-Shapeshifter path uses the native Kill button and forwards the matching kill-animation setup to the original Viper implementation.
+- The Viper-on-Shapeshifter path and the borrowed Shapeshifter ability engine still require in-game validation.
 
 ## License
 
