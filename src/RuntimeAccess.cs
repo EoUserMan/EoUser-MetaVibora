@@ -60,18 +60,19 @@ internal static class RuntimeAccess
 
         for (Type type = instance.GetType(); type != null; type = type.BaseType)
         {
-            PropertyInfo property = type.GetProperty(name, AnyInstance | BindingFlags.DeclaredOnly);
-            if (property != null)
+            try
             {
-                try { return property.GetValue(instance); }
-                catch { }
-            }
+                PropertyInfo property = type.GetProperty(name, AnyInstance | BindingFlags.DeclaredOnly);
+                if (property != null)
+                    return property.GetValue(instance);
 
-            FieldInfo field = type.GetField(name, AnyInstance | BindingFlags.DeclaredOnly);
-            if (field != null)
+                FieldInfo field = type.GetField(name, AnyInstance | BindingFlags.DeclaredOnly);
+                if (field != null)
+                    return field.GetValue(instance);
+            }
+            catch
             {
-                try { return field.GetValue(instance); }
-                catch { }
+                // Continue walking the inheritance chain if a reflected member is unavailable.
             }
         }
 
@@ -85,18 +86,19 @@ internal static class RuntimeAccess
 
         for (Type current = type; current != null; current = current.BaseType)
         {
-            PropertyInfo property = current.GetProperty(name, AnyStatic | BindingFlags.DeclaredOnly);
-            if (property != null)
+            try
             {
-                try { return property.GetValue(null); }
-                catch { }
-            }
+                PropertyInfo property = current.GetProperty(name, AnyStatic | BindingFlags.DeclaredOnly);
+                if (property != null)
+                    return property.GetValue(null);
 
-            FieldInfo field = current.GetField(name, AnyStatic | BindingFlags.DeclaredOnly);
-            if (field != null)
+                FieldInfo field = current.GetField(name, AnyStatic | BindingFlags.DeclaredOnly);
+                if (field != null)
+                    return field.GetValue(null);
+            }
+            catch
             {
-                try { return field.GetValue(null); }
-                catch { }
+                // Continue walking the inheritance chain.
             }
         }
 
@@ -192,7 +194,7 @@ internal static class RuntimeAccess
         }
 
         // Fallback: role definitions are commonly retained as Unity assets.
-        Type resourcesType = FindType("Resources");
+        Type resourcesType = FindType("UnityEngine.Resources");
         MethodInfo findAll = resourcesType?.GetMethods(AnyStatic)
             .FirstOrDefault(m => m.Name == "FindObjectsOfTypeAll" &&
                                  m.GetParameters().Length == 1 &&
