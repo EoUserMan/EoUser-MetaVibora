@@ -26,7 +26,6 @@ internal static class MetaViboraRuntime
     // ability engine. No new RoleBehaviour component is created or assigned.
     private static object _borrowedShapeshifterRole;
     private static object _borrowedShapeshifterOriginalPlayer;
-    private static object _viperRoleDefinition;
 
     private static int? _expectedViperVictimId;
     private static int _expectedViperKillTicks;
@@ -163,14 +162,9 @@ internal static class MetaViboraRuntime
         _activeRoleKind = kind;
         _originalSecondaryAbility = RuntimeAccess.ReadMember(role, "SecondaryAbility");
 
-        string oppositeRoleName = kind == ActiveRoleKind.Viper
-            ? "ShapeshifterRole"
-            : "ViperRole";
-        string oppositeEnumName = kind == ActiveRoleKind.Viper
-            ? "Shapeshifter"
-            : "Viper";
-
-        object roleDefinition = FindRoleDefinition(oppositeRoleName, oppositeEnumName);
+        // Both extra buttons use the valid native Shapeshifter AbilityButtonSettings
+        // as their UI template. The Viper kill itself is routed through KillButton.
+        object roleDefinition = FindRoleDefinition("ShapeshifterRole", "Shapeshifter");
         object originalSettings = RuntimeAccess.ReadMember(roleDefinition, "Ability");
 
         if (originalSettings == null)
@@ -364,7 +358,7 @@ internal static class MetaViboraRuntime
     private static void UseOriginalViperKill()
     {
         object target = InvokeBest(_activeRole, "FindClosestTarget");
-        if (ReferenceEquals(target, InvokeFailure.Value) || target == null)
+        if (Equals(target, InvokeFailure.Value) || target == null)
         {
             _log.LogInfo("MetaVibora: Viper secondary click ignored because there is no valid nearby target.");
             return;
@@ -392,7 +386,7 @@ internal static class MetaViboraRuntime
         _expectedViperKillTicks = 250;
 
         object result = InvokeBest(killButton, "DoClick");
-        if (ReferenceEquals(result, InvokeFailure.Value))
+        if (Equals(result, InvokeFailure.Value))
         {
             _expectedViperVictimId = null;
             _expectedViperKillTicks = 0;
