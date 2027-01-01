@@ -34,6 +34,10 @@ The Viper dissolve bridge still depends on the runtime exposing a usable `ViperR
 
 The combination is intentionally restricted to FreePlay and the local player until it has been verified in-game. Do not treat the current build as online-compatible.
 
+## License
+
+This project is proprietary and protected by copyright. All rights reserved. Copying, modifying, or redistributing it requires prior written permission from the copyright holder. See [LICENSE](LICENSE).
+
 ## Technical notes
 
 - Game version used for the initial investigation: Among Us 2026.12.1.
