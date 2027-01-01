@@ -17,7 +17,7 @@ In **FreePlay only**, the mod keeps whichever original role the local player rec
 - The game button is configured through `RoleBehaviour.SecondaryAbility` and `InitializeSecondaryAbilityButton()`.
 - The native `SecondaryAbilityButton` dispatches to `RoleBehaviour.UseSecondaryAbility()`; the plugin routes that call to the copied ability for the active local role.
 - For the Viper-to-Shapeshifter direction, the game’s original Shapeshifter selection menu and `CmdCheckShapeshift` flow are reused. In FreePlay, the role check is temporarily adapted only while the native shapeshift request is validated.
-- The original Shapeshift animation callback expects a `ShapeshifterRole` instance for the optional evidence effect. A guarded Harmony transpiler skips that evidence call when the actual role is still Viper, without replacing the player's role object.
+- The original Shapeshift animation callback expects a `ShapeshifterRole` instance for the optional evidence effect. A guarded Harmony transpiler skips that evidence call when the actual role is still Viper, without replacing the player's role object. Role-instance matching uses IL2CPP wrapper equality so the secondary button click reaches the Viper ability handler.
 - For the Shapeshifter-to-Viper direction, the copied button uses the existing kill target and native murder validation. The mod requests the Viper body prefab and applies `ViperDeadBody.SetupViperInfo` when the kill animation runs.
 - The implementation is reflection-based so it does not require generated Among Us interop assemblies at compile time.
 
@@ -36,7 +36,7 @@ Install the managed DLL in the loader's `BepInEx/plugins` directory (or import i
 
 Target loaders: **EriMods Celular** and **UserMods** when they run the compatible BepInEx Fusion / .NET 10 IL2CPP runtime.
 
-**Version 0.3.1 is an implementation build, not yet verified in-game.** A successful build confirms compilation only. Test both role directions in Among Us FreePlay:
+**Version 0.3.2 is an implementation build, not yet verified in-game.** A successful build confirms compilation only. Test both role directions in Among Us FreePlay:
 
 1. Receive Viper and verify the original Viper kill plus the extra Shapeshifter secondary button.
 2. Receive Shapeshifter and verify the original transformation plus the extra Viper secondary button.
