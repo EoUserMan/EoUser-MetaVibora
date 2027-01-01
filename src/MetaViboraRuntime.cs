@@ -213,7 +213,7 @@ internal static class MetaViboraRuntime
             if (role == null || player == null)
                 return;
 
-            if (!ReferenceEquals(_activeRole, role))
+            if (!SameObject(_activeRole, role))
                 ResetRoleState();
 
             _activeRole = role;
@@ -347,11 +347,12 @@ internal static class MetaViboraRuntime
     private static bool SecondaryAbilityPrefix(object __instance)
     {
         if (!RuntimeAccess.IsFreePlay() || __instance == null ||
-            !ReferenceEquals(__instance, _activeRole))
+            !SameObject(__instance, _activeRole))
             return true;
 
         if (_mode == SecondaryMode.ViperGetsShapeshifter)
         {
+            _log.LogInfo("MetaVibora: native secondary button click intercepted for Viper -> Shapeshifter.");
             UseCopiedShapeshifterAbility(__instance);
             return false;
         }
@@ -512,7 +513,7 @@ internal static class MetaViboraRuntime
             RuntimeAccess.IsFreePlay() &&
             RuntimeAccess.IsLocalPlayer(__instance) &&
             _mode == SecondaryMode.ViperGetsShapeshifter &&
-            ReferenceEquals(role, _activeRole);
+            SameObject(role, _activeRole);
     }
 
     private static void CmdCheckShapeshiftPostfix()
@@ -528,7 +529,7 @@ internal static class MetaViboraRuntime
 
         object data = RuntimeAccess.ReadMember(__instance, "Data");
         object role = RuntimeAccess.ReadMember(data, "Role");
-        if (role == null || !ReferenceEquals(role, _activeRole))
+        if (role == null || !SameObject(role, _activeRole))
             return;
 
         Type roleTypes = RuntimeAccess.FindType("RoleTypes");
@@ -566,7 +567,7 @@ internal static class MetaViboraRuntime
             _mode != SecondaryMode.ShapeshifterGetsViper ||
             _viperDeadBodyPrefab == null ||
             __args == null || __args.Length == 0 ||
-            !ReferenceEquals(__args[0], _activeRole))
+            !SameObject(__args[0], _activeRole))
             return true;
 
         __result = _viperDeadBodyPrefab;
@@ -753,6 +754,24 @@ internal static class MetaViboraRuntime
 
         object hud = RuntimeAccess.ReadStaticMember(RuntimeAccess.FindType("HudManager"), "Instance");
         return RuntimeAccess.ReadMember(hud, "SecondaryAbilityButton");
+    }
+
+
+    private static bool SameObject(object left, object right)
+    {
+        if (ReferenceEquals(left, right))
+            return true;
+        if (left == null || right == null)
+            return false;
+
+        try
+        {
+            return left.Equals(right);
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private static bool IsShapeshifted(object player)
