@@ -89,8 +89,15 @@ internal static class MetaViboraRuntime
 
         HarmonyLib.HarmonyMethod prefix = CreatePatchMethod(prefixName);
         HarmonyLib.HarmonyMethod postfix = CreatePatchMethod(postfixName);
-        harmony.Patch(original, prefix: prefix, postfix: postfix);
-        _log.LogInfo($"Patched {label}: {original.DeclaringType?.FullName}.{original.Name}");
+        try
+        {
+            harmony.Patch(original, prefix: prefix, postfix: postfix);
+            _log.LogInfo($"Patched {label}: {original.DeclaringType?.FullName}.{original.Name}");
+        }
+        catch (Exception ex)
+        {
+            _log.LogWarning($"Could not apply hook {label}: {ex.GetBaseException().Message}");
+        }
     }
 
     private static HarmonyLib.HarmonyMethod CreatePatchMethod(string name)
@@ -296,7 +303,6 @@ internal static class MetaViboraRuntime
 
         if (IsShapeshifted(player))
         {
-            InvokeBest(player, "NetTransform.Halt");
             InvokeBest(RuntimeAccess.ReadMember(player, "NetTransform"), "Halt");
             InvokeBest(player, "CmdCheckRevertShapeshift", true);
             _shapeDurationRemaining = 0f;
@@ -380,8 +386,9 @@ internal static class MetaViboraRuntime
         object killButton = RuntimeAccess.ReadMember(hud, "KillButton");
         object target = RuntimeAccess.ReadMember(killButton, "Target");
 
+        object canInteract = InvokeBest(killButton, "CanInteract");
         if (target == null || ReadBool(killButton, "IsOnCooldown") ||
-            !ReadBool(killButton, "CanInteract"))
+            canInteract == InvokeFailure.Value || !Convert.ToBoolean(canInteract))
             return;
 
         EnsureViperDeadBodyPrefab();
@@ -420,13 +427,13 @@ internal static class MetaViboraRuntime
 
     private static void CmdCheckShapeshiftPrefix(object __instance)
     {
+        object data = RuntimeAccess.ReadMember(__instance, "Data");
+        object role = RuntimeAccess.ReadMember(data, "Role");
         _allowMetaShiftCheck =
             RuntimeAccess.IsFreePlay() &&
             RuntimeAccess.IsLocalPlayer(__instance) &&
             _mode == SecondaryMode.ViperGetsShapeshifter &&
-            ReferenceEquals(RuntimeAccess.ReadMember(__instance, "Data") is object data
-                ? RuntimeAccess.ReadMember(data, "Role")
-                : null, _activeRole);
+            ReferenceEquals(role, _activeRole);
     }
 
     private static void CmdCheckShapeshiftPostfix()
