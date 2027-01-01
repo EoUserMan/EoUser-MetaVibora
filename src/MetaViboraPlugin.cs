@@ -9,7 +9,7 @@ public sealed class MetaViboraPlugin : BasePlugin
 {
     public const string PluginGuid = "com.eouser.metavibora";
     public const string PluginName = "MetaVibora";
-    public const string PluginVersion = "0.4.0";
+    public const string PluginVersion = "0.5.0";
 
     private Harmony _harmony;
 
@@ -21,9 +21,8 @@ public sealed class MetaViboraPlugin : BasePlugin
             MetaViboraPatches.Install(_harmony, Log);
 
             Log.LogInfo($"{PluginName} {PluginVersion} loaded.");
-            Log.LogInfo("Stage 1: in FreePlay, local Viper receives a second native button using the supplied Metamorph icon.");
-            Log.LogInfo("The original Viper ability remains in place. The new button action is not implemented yet.");
-            Log.LogInfo("No role is replaced or cloned.");
+            Log.LogInfo("In FreePlay, Viper receives a Metamorph secondary button and Shapeshifter receives a Viper secondary button.");
+            Log.LogInfo("Secondary clicks are routed through the original game ability/kill entry points; in-game behavior still requires verification.");
         }
         catch (Exception ex)
         {
