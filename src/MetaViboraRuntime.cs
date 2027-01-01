@@ -169,7 +169,7 @@ internal static class MetaViboraRuntime
 
         if (originalSettings == null)
         {
-            _log.LogWarning($"MetaVibora: original {oppositeEnumName} ability settings were not found.");
+            _log.LogWarning($"MetaVibora: original Shapeshifter ability settings were not found.");
             RestoreActiveRole();
             return;
         }
@@ -177,7 +177,7 @@ internal static class MetaViboraRuntime
         _secondarySettings = InstantiateUnityObject(originalSettings);
         if (_secondarySettings == null)
         {
-            _log.LogWarning($"MetaVibora: could not copy {oppositeEnumName} ability settings.");
+            _log.LogWarning($"MetaVibora: could not copy Shapeshifter ability settings.");
             RestoreActiveRole();
             return;
         }
